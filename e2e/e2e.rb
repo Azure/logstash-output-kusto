@@ -100,6 +100,7 @@ class E2E
     # exercises a second pre-provisioned database as well.
     kusto {
       path => "#{@work_directory}/dyntmp%{+YYYY-MM-dd-HH-mm}.txt"
+      dynamic_event_routing => true
       stale_cleanup_type => "interval"
       stale_cleanup_interval => 2
       cli_auth => true

@@ -23,6 +23,7 @@ describe LogStash::Outputs::Kusto do
 
   # Shared dynamic-routing config (database/table/mapping are field references).
   let(:dynamic_options) { options.merge(
+    'dynamic_event_routing' => true,
     'path' => './kusto_tst/%{+YYYY-MM-dd-HH-mm}',
     'table' => '%{[@metadata][table]}',
     'database' => '%{[@metadata][database]}',
@@ -52,6 +53,7 @@ describe LogStash::Outputs::Kusto do
       it "rejects streaming with dynamic routing settings #{routing_settings.inspect}" do
         Dir.mktmpdir('kusto-dynamic-streaming') do |directory|
           kusto = described_class.new(options.merge(routing_settings).merge(
+            'dynamic_event_routing' => true,
             'ingestion_mode' => 'streaming',
             'streaming_temp_directory' => directory
           ))
@@ -642,7 +644,9 @@ describe LogStash::Outputs::Kusto do
         sent = []
         allow(kusto).to receive(:kusto_send_file) { |f| sent << f }
         kusto.send(:recover_past_files)
-        expect(sent).to include(match)
+        expect(sent.length).to eq(1)
+        expect(sent.first).to eq(match)
+        expect(File.read(sent.first)).to eq('{}')
         expect(sent).not_to include(decoy)
         kusto.close
       end
@@ -650,6 +654,7 @@ describe LogStash::Outputs::Kusto do
 
     it 'computes a recovery scan directory free of field references for a relative path' do
       kusto = described_class.new(options.merge(
+        'dynamic_event_routing' => true,
         'path' => './kusto_tst/%{+YYYY-MM-dd-HH-mm}',
         'table' => '%{[@metadata][table]}',
         'database' => 'mydb'
@@ -663,6 +668,7 @@ describe LogStash::Outputs::Kusto do
 
     it 'locates the scan directory even when the path uses backslash separators' do
       kusto = described_class.new(options.merge(
+        'dynamic_event_routing' => true,
         'path' => './kusto_tst/%{+YYYY-MM-dd-HH-mm}',
         'table' => '%{[@metadata][table]}',
         'database' => 'mydb'
@@ -682,6 +688,7 @@ describe LogStash::Outputs::Kusto do
       require 'tmpdir'
       Dir.mktmpdir do |dir|
         kusto = described_class.new(options.merge(
+          'dynamic_event_routing' => true,
           'path' => "#{dir}/out-%{+YYYY-MM-dd-HH-mm}",
           'table' => '%{[@metadata][table]}',
           'database' => 'mydb',
@@ -776,7 +783,7 @@ describe LogStash::Outputs::Kusto do
 
   describe 'dynamic routing - register-time validation' do
 
-    let(:dyn) { options.merge('path' => './kusto_tst/%{+YYYY-MM-dd-HH-mm}', 'table' => '%{[@metadata][table]}') }
+    let(:dyn) { dynamic_options.merge('database' => 'mydatabase', 'json_mapping' => 'mymapping') }
 
     it 'fails fast when a static database is empty in dynamic mode' do
       kusto = described_class.new(dyn.merge('database' => ''))
@@ -1211,7 +1218,7 @@ describe LogStash::Outputs::Kusto do
       existing.set('[@metadata][database]', 'db'); existing.set('[@metadata][table]', 'existing'); existing.set('[@metadata][mapping]', 'm')
       existing_path = kusto.send(:generate_filepath, existing)
       # Simulate a file already open from a prior batch.
-      writer = IOWriter.new(StringIO.new, existing_path)
+      writer = described_class::DynamicIOWriter.new(StringIO.new, existing_path)
       writer.active = true
       allow(kusto).to receive(:open).and_return(writer)
       kusto.instance_variable_get(:@files)[existing_path] = writer
@@ -1256,8 +1263,7 @@ describe LogStash::Outputs::Kusto do
       mutex = kusto.instance_variable_get(:@io_mutex)
       allow(mutex).to receive(:synchronize).and_call_original
 
-      # A stale (inactive) file the cycle should close, queue for ingest, and
-      # remove from @files — all under the lock.
+      # Close and remove the inactive writer under the lock; submit after release.
       fd = double('writer', path: '/tmp/kusto/stale.kusto~db~t~m')
       allow(fd).to receive(:active).and_return(false)
       allow(fd).to receive(:active=)
@@ -1265,7 +1271,7 @@ describe LogStash::Outputs::Kusto do
       files = kusto.instance_variable_get(:@files)
       files['/tmp/kusto/stale.kusto~db~t~m'] = fd
       kusto.instance_variable_set(:@last_stale_cleanup_cycle, Time.now - 3600)
-      allow(kusto).to receive(:kusto_send_file)
+      allow(kusto).to receive(:kusto_send_file) { |_path| expect(mutex.owned?).to be(false) }
 
       kusto.send(:close_stale_files) # the interval-thread entry point
 

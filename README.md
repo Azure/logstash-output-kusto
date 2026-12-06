@@ -52,6 +52,34 @@ output {
 ```
 More information about configuring Logstash can be found in the [logstash configuration guide](https://www.elastic.co/guide/en/logstash/current/configuration.html)
 
+### Static queued compatibility (unreleased)
+
+Dynamic routing selects instance-specific receive/file/lifecycle methods at
+registration. Static outputs retain the released hot-path bodies without
+per-event routing-mode checks; startup validation and recovery safeguards remain.
+Static queued outputs retain deterministic paths, cached ingestion properties,
+and the released locking behavior: event-driven cleanup and close submit uploads
+under the writer mutex; interval cleanup remains outside that mutex. Static files
+are not moved into retirement directories, and there is no per-retired-file
+directory creation, rename or removal. Inherited mutable-path reuse, interval
+races and potentially unbounded shutdown remain; this is a compatibility
+contract, **not new hardening or a performance guarantee**. Shared streaming
+behavior is unchanged.
+
+Static startup recovery retains an anchored, regex-escaped `.database.table`
+suffix match, a regular-file guard and correct scan-root handling. It does not
+add physical-file deduplication or fallback ownership recovery. There is no
+automatic attribution of the default fallback: establish its original
+destination before manual replay. **`recovery_owner_id` is dynamic-only**; use
+isolated spool and fallback paths for different static outputs.
+
+**Unreleased-layout migration:** drain with the writing build/configuration before
+upgrading or changing routing modes where possible. Recovery excludes and prunes
+from traversal all directories whose names start with `.kusto-retired-<16hex>-`
+from earlier unreleased builds, regardless of owner, and warns that manual replay
+is required. These directories and their contents are not deleted or automatically
+uploaded; attribute retained normal and fallback files before replay.
+
 ### Streaming ingestion
 
 Queued ingestion remains the default and is recommended for high-throughput workloads. For lower ingestion latency, enable streaming mode:
@@ -94,10 +122,10 @@ The default spool is a destination-specific directory under Logstash `path.data`
 | **database**| Database name to place events. Supports Logstash field references (e.g. `%{[@metadata][database]}`) for dynamic routing. | Required |
 | **table** | Target table name to place events. Supports Logstash field references (e.g. `%{[@metadata][table]}`) for dynamic routing. | Required |
 | **json_mapping** | The **name** of a JSON ingestion mapping already defined on the target table (a mapping reference/name, not the mapping JSON itself). When omitted, columns are resolved by attribute names in the event JSON. Supports Logstash field references for dynamic routing. | Optional |
-| **dynamic_event_routing** | Forces dynamic routing even when `database`/`table`/`json_mapping` contain no field reference. Dynamic routing is enabled automatically whenever any of those values contains a `%{...}` field reference, so this flag is usually not needed. Defaults to false. | Optional |
+| **dynamic_event_routing** | Explicitly enables dynamic queued routing. Required when `database`, `table` or the effective mapping contains a `%{...}` field reference; otherwise startup fails. Can also be enabled with literal destinations. Defaults to false; references in `path` alone remain supported in static mode. | Required for dynamic routing |
 | **dynamic_routing_open_files_warning_threshold** | In dynamic mode, logs a warning when this many temporary files are held open at once, as an early signal of high routing cardinality. Emitted once until the count drops back below the threshold. Defaults to 100; set to 0 to disable. | Optional |
 | **dynamic_routing_max_open_files** | In dynamic mode, an optional hard cap on the number of temporary files held open at once. When the cap is reached, events whose route would open another file are sent to the dead letter queue (or dropped, with a warning, when it is disabled) instead of risking file-descriptor exhaustion (`EMFILE`). Defaults to 0 (no cap). **Recommended production hardening:** set this below the process descriptor limit (`ulimit -n`) and enable the dead letter queue so capped events are captured. | Optional |
-| **recovery_owner_id** | In dynamic mode, an optional stable identifier that participates in the per-output crash-recovery owner tag. Two outputs identical in `ingest_url`/`path`/`database`/`table`/`json_mapping` otherwise share recovery files; set a distinct `recovery_owner_id` on each (e.g. when they differ only by credentials or a pipeline conditional) to keep their crash recovery separate without using different `path` roots. Logstash's auto-generated `id` is deliberately not used because it changes between runs and would break recovery. | Optional |
+| **recovery_owner_id** | Dynamic-only stable discriminator for recovery files. Dynamic outputs identical in `ingest_url`/`path`/`database`/`table`/`json_mapping` otherwise share that recovery owner. Use distinct values for independent dynamic outputs; owner tags are not locks. Keep the value stable across restarts. This does not isolate static outputs: use separate static spool and fallback paths. Logstash's auto-generated `id` is not used because it can change between runs. | Optional |
 | **recovery** | If set to true (default), plugin will attempt to resend pre-existing temp files upon startup. With streaming, disabling recovery can leave committed spool files unprocessed after restart. | |
 | **delete_temp_files** | Determines if temp files will be deleted after a successful upload (true is default; set false for debug purposes only)| |
 | **flush_interval** | Queued-mode flush cadence in seconds. Default is 2; 0 flushes after each file's grouped writes within a received batch. Increasing it reduces flush frequency, but buffered writes may be lost on abrupt failure. Flushing does not initiate upload or guarantee power-loss durability. | |
@@ -121,9 +149,9 @@ export  LS_JAVA_OPTS="-Dhttp.proxyHost=1.2.34 -Dhttp.proxyPort=8989 -Dhttps.prox
 
 ### Dynamic event routing
 
-Dynamic routing is supported only with `ingestion_mode => "queued"` (the default).
-Combining automatic or explicitly enabled dynamic routing with streaming ingestion
-is rejected at startup; streaming destinations must be static.
+Dynamic routing requires `dynamic_event_routing => true` and is supported only
+with `ingestion_mode => "queued"` (the default). Combining it with streaming
+ingestion is rejected at startup; streaming destinations must be static.
 
 You can route each event to a different database, table and/or JSON mapping by
 using Logstash field references in the `database`, `table` or `json_mapping`
@@ -137,6 +165,7 @@ filter {
 
 output {
 	kusto {
+            dynamic_event_routing => true
             path         => "/tmp/kusto/%{+YYYY-MM-dd-HH-mm}.txt"
             ingest_url   => "https://ingest-<cluster-name>.kusto.windows.net/"
             app_id       => "<application id>"
@@ -151,9 +180,14 @@ output {
 
 Notes and caveats:
 
-- Dynamic routing turns on automatically when any of `database`, `table` or
-  `json_mapping` contains a `%{...}` field reference. You can also force it on
-  with `dynamic_event_routing => true`.
+- Dynamic routing is opt-in only. If the flag is omitted or false, a `%{...}`
+  reference in `database`, `table` or the effective mapping fails startup with
+  a message requiring `dynamic_event_routing => true` or a literal value. This
+  check happens before workers, spool files or recovery are started. References
+  in `path` alone do not require the flag and retain static file rotation.
+- The effective mapping is `json_mapping`, falling back to deprecated `mapping`
+  when `json_mapping` is nil or empty. An unused `mapping` value does not affect
+  the opt-in check.
 - Resolved `database`, `table` and `json_mapping` values may contain letters,
   digits, spaces, dots, dashes and underscores — the common Azure Data Explorer
   entity-naming characters (e.g. `Security.Events`, `App Logs`). The value is
@@ -183,11 +217,13 @@ Notes and caveats:
   Over-budget events go to the DLQ or are dropped with a specific reason.
   Filesystems with stricter component/full-path limits can still raise storage
   errors; those errors are propagated rather than silently dropping the batch.
-- **File lifetime.** Each active route/time-window writer uses an exclusively
+- **Dynamic file lifetime.** Each active route/time-window writer uses an exclusively
   created, unique physical file. Once closed for upload, its path is never reused
   by a later writer. This prevents a late event from appending to a file already
   being uploaded, including during cap-driven cleanup or restart recovery.
-  Static queued filenames and streaming spooling are unchanged.
+  This guarantee is dynamic-only: static queued paths remain deterministic and
+  may be reused while an earlier upload is in flight. Streaming spooling is
+  unchanged.
 - Events that cannot be routed — because the referenced field is missing or the
   resolved value is invalid — are **not** ingested into an unintended table.
   When Logstash's
@@ -258,6 +294,17 @@ Notes and caveats:
   after a failure, buffered writes can be lost on abrupt termination, and an
   outage can delay shutdown. Files retained with `delete_temp_files => false`
   remain eligible for recovery; use that setting only for debugging.
+- **Dynamic retirement and backpressure.** Writer state and file closure are
+  synchronized; closed generations are detached under the writer mutex, but
+  upload submission and caller-runs execution happen outside it. A blocked dynamic
+  interval upload therefore does not hold the writer mutex and block unrelated
+  active writers or periodic flushing. Dynamic shutdown waits for pending handoffs
+  before stopping the executor. The existing bounded upload queue and retry policy
+  remain: submitting workers and shutdown can still wait indefinitely during an
+  outage. No additional unbounded queue is introduced. Failed handoffs leave files
+  on disk for recovery; foreground failures propagate, while interval and shutdown
+  failures are logged. This does not change static cleanup locking or introduce
+  static retirement directories.
 - **High-cardinality routing has an operational cost.** Dynamic mode keeps one
   open temporary file per distinct *(time window × database × table × mapping)*
   combination, so routing to many destinations means many concurrent file
@@ -285,6 +332,9 @@ Notes and caveats:
   inputs/outputs) so capped events are captured in the DLQ rather than risking
   file-descriptor exhaustion. The cap and warning threshold must be finite,
   nonnegative integers (0 disables them).
+
+See [Static queued compatibility](#static-queued-compatibility-unreleased) for
+the static contract and manual replay of earlier unreleased retirement layouts.
 
 ### Monitoring queued ingestion
 
@@ -326,7 +376,7 @@ they do not cover direct streaming ingestion. Validate streaming monitoring sepa
 
 | Version | Release Date | Notes |
 | --- | --- | --- |
-| 2.3.0 | Unreleased | Dynamic database/table/mapping routing for queued ingestion, unique per-writer files, case-safe filenames, per-output recovery, invalid-route DLQ handling, and optional open-file limits. Addresses [#92](https://github.com/Azure/logstash-output-kusto/issues/92) and [#3](https://github.com/Azure/logstash-output-kusto/issues/3). See the dynamic routing section for limits and recovery caveats. |
+| 2.3.0 | Unreleased | Dynamic database/table/mapping routing for queued ingestion, with dynamic-only unique per-writer files, case-safe filenames, per-output recovery, invalid-route DLQ handling, and optional open-file limits. Static queued behavior retains its compatibility contract. Addresses [#92](https://github.com/Azure/logstash-output-kusto/issues/92) and [#3](https://github.com/Azure/logstash-output-kusto/issues/3). See the routing and static compatibility sections for limits and recovery caveats. |
 | 2.2.0 | 2026-07-16 | - Add opt-in Kusto streaming ingestion with byte-bounded requests, automatic queued fallback, durable restart recovery, bounded backpressure, secure local spooling, streaming metrics, and production stress coverage. Queued ingestion remains the default. |
 | 2.0.8 | 2024-10-23 | - Fix library deprecations, fix issues in the Azure Identity library  |
 | 2.0.7 | 2024-01-01 | - Update Kusto JAVA SDK  |

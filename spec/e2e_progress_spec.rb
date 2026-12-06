@@ -1,9 +1,10 @@
 # encoding: utf-8
-require_relative 'spec_helpers'
-require_relative '../e2e/e2e'
+require_relative 'e2e_helpers'
 require 'json'
 
 describe E2E, 'readiness and live ingestion evidence' do
+  include_context 'isolated E2E environment'
+
   let(:harness) { described_class.new }
   let(:pid) { 4242 }
   let(:client) { double('query client', close: nil) }

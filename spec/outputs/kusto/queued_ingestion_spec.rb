@@ -34,8 +34,8 @@ describe LogStash::Outputs::Kusto, 'queued ingestion compatibility' do
     ['static without mapping', {}, nil],
     ['deprecated mapping fallback', { 'mapping' => 'legacy' }, 'legacy'],
     ['json_mapping takes precedence', { 'json_mapping' => 'selected', 'mapping' => 'legacy' }, 'selected'],
-    ['dynamic optional mapping', { 'json_mapping' => '%{[@metadata][mapping]}' }, nil],
-    ['deprecated dynamic mapping fallback', { 'mapping' => '%{[@metadata][mapping]}' }, nil],
+    ['dynamic optional mapping', { 'json_mapping' => '%{[@metadata][mapping]}', 'dynamic_event_routing' => true }, nil],
+    ['deprecated dynamic mapping fallback', { 'mapping' => '%{[@metadata][mapping]}', 'dynamic_event_routing' => true }, nil],
     ['forced dynamic without mapping', { 'dynamic_event_routing' => true }, nil]
   ].each do |name, overrides, expected_mapping|
     it "uploads #{name} through the real codec, files, executor and Java properties" do
@@ -75,6 +75,7 @@ describe LogStash::Outputs::Kusto, 'queued ingestion compatibility' do
       'ingest_url' => 'https://ingest-test.kusto.windows.net',
       'app_id' => 'test-app', 'app_key' => 'test-key', 'app_tenant' => 'test-tenant',
       'database' => 'db', 'table' => 'orders', 'json_mapping' => template,
+      'dynamic_event_routing' => true,
       'flush_interval' => 0, 'recovery' => false
     )
     @plugin.instance_variable_set(:@logger, logger)

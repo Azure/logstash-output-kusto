@@ -1,8 +1,9 @@
 # encoding: utf-8
-require_relative 'spec_helpers'
-require_relative '../e2e/e2e'
+require_relative 'e2e_helpers'
 
 describe E2E do
+  include_context 'isolated E2E environment'
+
   let(:harness) { described_class.new }
   let(:query_client) { double('query client') }
   let(:row) { CSV.read(File.expand_path('../e2e/dataset.csv', __dir__)).first }
@@ -50,6 +51,7 @@ describe E2E do
     expect(destinations.last(2).map(&:last).uniq.length).to eq(2)
     config = harness.instance_variable_get(:@logstash_config)
     expect(config.scan('stale_cleanup_type => "interval"').length).to eq(3)
+    expect(config.scan('dynamic_event_routing => true').length).to eq(1)
     expect(config).to include('database => "%{[@metadata][kusto_database]}"')
     expect(config).to include('table => "%{[@metadata][kusto_table]}"')
     expect(config).to include('json_mapping => "%{[@metadata][kusto_mapping]}"')

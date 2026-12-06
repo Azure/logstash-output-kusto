@@ -26,6 +26,47 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     # Possessive matching avoids backtracking within a field reference.
     FIELD_REF = /%\{[^}]++\}/
 
+    module DynamicRouting
+      def ingestion_properties_for(path)
+        target = decode_routing_target(path)
+        return nil if target.nil?
+
+        @logger.debug('Resolved dynamic routing target from file.', database: target[:database], table: target[:table], json_mapping: target[:mapping])
+        build_ingestion_properties(target[:database], target[:table], target[:mapping])
+      end
+
+      private
+
+      def upload_queued(path, delete_on_success)
+        file_size = File.size(path)
+        @logger.debug("Sending file to kusto: #{path}. size: #{file_size}")
+
+        ingestion_properties = ingestion_properties_for(path)
+        if ingestion_properties.nil?
+          # Invalid persisted names must remain untouched, even for empty files.
+          @logger.warn('Invalid dynamic routing target; file retained for manual recovery.', path: path)
+          return
+        end
+        if file_size > 0
+          file_source_info = Java::com.microsoft.azure.kusto.ingest.source.FileSourceInfo.new(path)
+          @kusto_client.ingestFromFile(file_source_info, ingestion_properties)
+        else
+          @logger.warn("File #{path} is an empty file and is not ingested.")
+        end
+        File.delete(path) if delete_on_success
+        @logger.debug("File #{path} sent to kusto.")
+      rescue Errno::ENOENT => e
+        @logger.error("File doesn't exist! Unrecoverable error.", exception: e.class, message: e.message, path: path, backtrace: e.backtrace)
+      rescue Java::JavaNioFile::NoSuchFileException => e
+        @logger.error("File doesn't exist! Unrecoverable error.", exception: e.class, message: e.message, path: path, backtrace: e.backtrace)
+      rescue => e
+        # Queued retries are unbounded; persistent failures can delay shutdown.
+        @logger.error('Uploading failed, retrying.', exception: e.class, message: e.message, path: path, backtrace: e.backtrace)
+        sleep RETRY_DELAY_SECONDS
+        retry
+      end
+    end
+
     def initialize(ingest_url, app_id, app_key, app_tenant, managed_identity_id, cli_auth, database, table, json_mapping, dynamic_routing, delete_local, proxy_host , proxy_port , proxy_protocol,logger, threadpool = DEFAULT_THREADPOOL, ingestion_mode = 'queued', streaming_max_retry_attempts = 2, streaming_retry_backoff_seconds = 1, kusto_client = nil, sleeper = nil, streaming_metric = nil)
       @workers_pool = threadpool
       @logger = logger
@@ -39,6 +80,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       @retry_condition = ConditionVariable.new
       @stopping = false
       validate_config(database, table, json_mapping, dynamic_routing, proxy_protocol, app_id, app_key, managed_identity_id, cli_auth)
+      extend DynamicRouting if @dynamic_routing
       @logger.info('Preparing Kusto resources.')
 
       kusto_java = Java::com.microsoft.azure.kusto
@@ -218,15 +260,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       file_size = File.size(path)
       @logger.debug("Sending file to kusto: #{path}. size: #{file_size}")
 
-      ingestion_properties = ingestion_properties_for(path)
-      if ingestion_properties.nil?
-        # Invalid persisted names must remain untouched, even for empty files.
-        @logger.warn('Invalid dynamic routing target; file retained for manual recovery.', path: path)
-        return
-      end
       if file_size > 0
         file_source_info = Java::com.microsoft.azure.kusto.ingest.source.FileSourceInfo.new(path)
-        @kusto_client.ingestFromFile(file_source_info, ingestion_properties)
+        @kusto_client.ingestFromFile(file_source_info, @ingestion_properties)
       else
         @logger.warn("File #{path} is an empty file and is not ingested.")
       end
@@ -487,13 +523,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     # carries no valid routing marker (e.g. a dead-letter/failure file), so the
     # caller can skip it instead of ingesting into the wrong table.
     def ingestion_properties_for(path)
-      return @ingestion_properties unless @dynamic_routing
-
-      target = decode_routing_target(path)
-      return nil if target.nil?
-
-      @logger.debug('Resolved dynamic routing target from file.', database: target[:database], table: target[:table], json_mapping: target[:mapping])
-      build_ingestion_properties(target[:database], target[:table], target[:mapping])
+      @ingestion_properties
     end
 
     # Decode persisted routes with the shared validator's legacy-file compatibility.

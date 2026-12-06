@@ -6,11 +6,13 @@ require 'timeout'
 describe LogStash::Outputs::Kusto, 'static queued preparation' do
   let(:logger) { spy('logger') }
   let(:uploader) { double('offline uploader', upload_async: nil, stop: nil) }
+  let(:uploads) { [] }
 
   before do
     @directory = Dir.mktmpdir('kusto-static-routing')
     @outputs = []
     allow(described_class::Ingestor).to receive(:new).and_return(uploader)
+    allow(uploader).to receive(:upload_async) { |path, _delete| uploads << path }
   end
 
   after do
@@ -53,9 +55,10 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
   end
 
   [true, false].each do |recreate|
-    it "prepares paths outside the lock but checks and writes shared state inside it (recreate=#{recreate})" do
+    it "preserves unlocked event preparation and locked writer access (recreate=#{recreate})" do
       plugin = output('create_if_deleted' => recreate)
       mutex = plugin.instance_variable_get(:@io_mutex)
+      deletion_locks = []
       ev = event(1)
       allow(ev).to receive(:sprintf).and_wrap_original do |method, *args|
         expect(mutex.owned?).to be(false)
@@ -65,7 +68,11 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
         expect(mutex.owned?).to be(false)
         method.call(*args)
       end
-      %i[deleted? cached? close_stale_files_locked].each do |name|
+      allow(plugin).to receive(:deleted?).and_wrap_original do |method, *args|
+        deletion_locks << mutex.owned?
+        method.call(*args)
+      end
+      %i[cached? close_stale_files].each do |name|
         allow(plugin).to receive(name).and_wrap_original do |method, *args|
           expect(mutex.owned?).to be(true)
           method.call(*args)
@@ -86,6 +93,9 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
       plugin.multi_receive([ev])
       path = recreate ? plugin.send(:generate_filepath, ev) : plugin.failure_path
       expect(ids(path)).to eq([1])
+      expect(deletion_locks.shift).to be(false) unless recreate
+      expect(deletion_locks).not_to be_empty
+      expect(deletion_locks).to all(be(true))
     end
   end
 
@@ -118,6 +128,39 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
       join_workers(workers)
     end
     expect(ids(plugin.send(:generate_filepath, event(0)))).to eq([2, 1])
+  end
+
+  it 'allows another worker to write while a static per-event existence check is blocked' do
+    plugin = output('create_if_deleted' => false)
+    slow_event, fast_event = event(1, 'slow'), event(2, 'fast')
+    slow_path, fast_path = [slow_event, fast_event].map { |ev| plugin.send(:generate_filepath, ev) }
+    [slow_path, fast_path].each do |path|
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, '')
+    end
+    entered, release, finished = Queue.new, Queue.new, Queue.new
+    block_once = true
+    allow(plugin).to receive(:deleted?).and_wrap_original do |method, path|
+      if path == slow_path && block_once
+        block_once = false
+        entered << true
+        release.pop
+      end
+      method.call(path)
+    end
+    workers = []
+    begin
+      workers << Thread.new { plugin.multi_receive([slow_event]) }
+      Timeout.timeout(10) { entered.pop }
+      workers << Thread.new { plugin.multi_receive([fast_event]); finished << true }
+      Timeout.timeout(10) { finished.pop }
+      expect(ids(fast_path)).to eq([2])
+    ensure
+      release << true
+      join_workers(workers)
+    end
+    expect(ids(slow_path)).to eq([1])
+    expect(File.exist?(plugin.failure_path)).to be(false)
   end
 
   it 'keeps every event and within-batch order across concurrent workers and eight paths' do
@@ -164,6 +207,7 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
 
   it 'keeps traversal and sibling-prefix paths in the static failure file' do
     plugin = output
+    expect(plugin.send(:inside_file_root?, plugin.instance_variable_get(:@file_root))).to be(false)
     plugin.multi_receive([event(1, '../outside'), event(2, "../#{File.basename(@directory)}-evil")])
     expect(plugin.instance_variable_get(:@files).keys).to eq([plugin.failure_path])
     expect(ids(plugin.failure_path)).to eq([1, 2])
@@ -196,7 +240,7 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
   end
 
   [true, false].each do |exists_at_write|
-    it "checks file existence after preparation, inside the lock (exists=#{exists_at_write})" do
+    it "checks file existence after path formatting (exists=#{exists_at_write})" do
       plugin = output('create_if_deleted' => false)
       ev = event(1)
       path = plugin.send(:generate_filepath, ev)
@@ -235,16 +279,22 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
     end
   end
 
-  it 'keeps periodic flushing, writer closure, and interval cleanup under the lock' do
+  it 'locks flushing but preserves the released unlocked interval cleanup boundary' do
     plugin = output('stale_cleanup_type' => 'interval', 'stale_cleanup_interval' => 0)
     plugin.multi_receive([event(1)])
     writer = plugin.instance_variable_get(:@files).values.first
     mutex = plugin.instance_variable_get(:@io_mutex)
-    %i[flush close].each do |operation|
-      allow(writer).to receive(operation).and_wrap_original do |method, *args|
-        expect(mutex.owned?).to be(true)
-        method.call(*args)
-      end
+    allow(writer).to receive(:flush).and_wrap_original do |method, *args|
+      expect(mutex.owned?).to be(true)
+      method.call(*args)
+    end
+    allow(writer).to receive(:close).and_wrap_original do |method, *args|
+      expect(mutex.owned?).to be(false)
+      method.call(*args)
+    end
+    allow(uploader).to receive(:upload_async) do |path, _delete|
+      expect(mutex.owned?).to be(false)
+      uploads << path
     end
     plugin.send(:flush_pending_files)
     Thread.new do
@@ -252,8 +302,10 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
       plugin.send(:close_stale_files)
     end.value
     expect(plugin.instance_variable_get(:@files)).to be_empty
-    expect(uploader).to have_received(:upload_async).with(writer.path, true).once
-    expect(ids(writer.path)).to eq([1])
+    expect(uploads.length).to eq(1)
+    expect(uploads.first).to eq(writer.path)
+    expect(ids(uploads.first)).to eq([1])
+    expect(File.exist?(writer.path)).to be(true)
   end
 
   it 'lets cleanup retire a writer during preparation without reusing the closed descriptor' do
@@ -284,8 +336,9 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
     end
     current = plugin.instance_variable_get(:@files).values.first
     expect(current).not_to equal(original)
+    expect(current.path).to eq(original.path)
     expect(ids(current.path)).to eq([1, 2])
-    # Static filenames still append; immutable upload generations are dynamic-only.
+    expect(uploads.first).to eq(original.path)
   end
 
   it 'preserves periodic-flusher behavior and custom encoded bytes' do
@@ -308,8 +361,9 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
     original = plugin.instance_variable_get(:@files).values.first
     plugin.multi_receive_encoded([])
     expect(plugin.instance_variable_get(:@files)).to be_empty
-    expect(uploader).to have_received(:upload_async).with(original.path, true).once
-    expect(ids(original.path)).to eq([1])
+    expect(uploads.length).to eq(1)
+    expect(uploads.first).to eq(original.path)
+    expect(ids(uploads.first)).to eq([1])
   end
 
   it 'recovers static files under a relative configured path without scanning outside its root' do
@@ -319,15 +373,16 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
     File.write(mine, "{}\n")
     begin
       output('path' => "#{relative_root}/out-%{+YYYY-MM-dd-HH-mm}", 'recovery' => true)
-      expect(uploader).to have_received(:upload_async).with(mine, true).once
-      expect(uploader).to have_received(:upload_async).once
+      expect(uploads.length).to eq(1)
+      expect(uploads.first).to eq(mine)
+      expect(File.read(uploads.first)).to eq("{}\n")
     ensure
       FileUtils.remove_entry(relative_root)
     end
   end
 
   it 'does not use the static branch for dynamic destinations' do
-    plugin = output('table' => '%{[host]}', 'dynamic_routing_max_open_files' => 1)
+    plugin = output('table' => '%{[host]}', 'dynamic_routing_max_open_files' => 1, 'dynamic_event_routing' => true)
     dlq = spy('DLQ')
     plugin.instance_variable_set(:@dlq_writer, dlq)
     ev = event(1, 'one')
@@ -347,7 +402,8 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
     File.write(File.join(@directory, 'old.dbXprod.ordersXlive'), "{}\n")
     Dir.mkdir(File.join(@directory, 'directory.db.prod.orders.live'))
     plugin.send(:recover_past_files)
-    expect(uploader).to have_received(:upload_async).with(mine, true).once
-    expect(uploader).to have_received(:upload_async).once
+    expect(uploads.length).to eq(1)
+    expect(uploads.first).to eq(mine)
+    expect(File.read(uploads.first)).to eq("{}\n")
   end
 end

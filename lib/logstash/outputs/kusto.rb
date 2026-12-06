@@ -267,10 +267,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   # after upload is successful
   config :delete_temp_files, validate: :boolean, default: true
 
-  # When true, force dynamic routing on even if `database`, `table` and
-  # `json_mapping` contain no field references. Dynamic routing is also enabled
-  # automatically whenever any of those values contains a `%{...}` field
-  # reference, so setting this flag explicitly is usually unnecessary.
+  # Explicitly enable dynamic queued routing. Destination field references require
+  # this flag; references in `path` alone remain supported in static mode.
   config :dynamic_event_routing, validate: :boolean, default: false
 
   # Logs a warning when dynamic routing is holding at least this many temporary
@@ -336,21 +334,24 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @files = {}
     @io_mutex = Mutex.new
 
-    validate_routing_limit('dynamic_routing_max_open_files', dynamic_routing_max_open_files)
-    validate_routing_limit('dynamic_routing_open_files_warning_threshold', dynamic_routing_open_files_warning_threshold)
-
+    mapping_setting = 'json_mapping'
     final_mapping = json_mapping
     if final_mapping.nil? || final_mapping.empty?
       final_mapping = mapping
+      mapping_setting = 'mapping'
     end
 
-    # Dynamic routing is active when the user explicitly opts in, or whenever any
-    # of the routing targets contains a Logstash field reference that must be
-    # resolved per event.
-    @dynamic_routing = dynamic_event_routing ||
-                       value_dynamic?(database) ||
-                       value_dynamic?(table) ||
-                       value_dynamic?(final_mapping)
+    @dynamic_routing = dynamic_event_routing
+    extend DynamicRouting if @dynamic_routing
+    unless @dynamic_routing
+      { 'database' => database, 'table' => table, mapping_setting => final_mapping }.each do |name, value|
+        next unless value_dynamic?(value)
+
+        raise LogStash::ConfigurationError,
+              "#{name} contains a Logstash field reference. Set dynamic_event_routing => true " \
+              'to enable per-event destinations with queued ingestion, or supply a literal value.'
+      end
+    end
 
     if ingestion_mode == 'streaming' && @dynamic_routing
       raise LogStash::ConfigurationError,
@@ -363,6 +364,13 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     # table are required; json_mapping is optional but, when given as a literal,
     # must still be a valid value.
     if @dynamic_routing
+      @handoffs_drained = ConditionVariable.new
+      @pending_handoffs = 0
+      @close_mutex = Mutex.new
+      @closing = false
+      @closed = false
+      validate_routing_limit('dynamic_routing_max_open_files', dynamic_routing_max_open_files)
+      validate_routing_limit('dynamic_routing_open_files_warning_threshold', dynamic_routing_open_files_warning_threshold)
       validate_dynamic_literal('database', database)
       validate_dynamic_literal('table', table)
       validate_dynamic_literal('json_mapping', final_mapping, optional: true)
@@ -397,14 +405,13 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
                      File.dirname(path)
                    end
       @failure_path = File.join(@file_root, @filename_failure)
-      # These containment inputs are fixed for this registered output. Only the
-      # event's resolved path needs expanding/normalizing on the receive path.
-      @windows_paths = Gem.win_platform?
-      @normalized_file_root = File.expand_path(@file_root)
-      @normalized_file_root = @normalized_file_root.tr('\\', '/') if @windows_paths
-      @normalized_file_root.freeze
-      @file_root_prefix = "#{@normalized_file_root}/".freeze
-      @path_has_field_ref = !!path_with_field_ref?
+      if @dynamic_routing
+        @windows_paths = Gem.win_platform?
+        @normalized_file_root = File.expand_path(@file_root)
+        @normalized_file_root = @normalized_file_root.tr('\\', '/') if @windows_paths
+        @normalized_file_root.freeze
+        @file_root_prefix = "#{@normalized_file_root}/".freeze
+      end
     else
       validate_streaming_config
       @streaming_chunker = StreamingChunker.new(streaming_max_request_bytes.to_i)
@@ -442,8 +449,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     end
 
     # Cache a real DLQ writer; handle_unroutable_event defines the fallback policy.
-    @dlq_writer = dlq_enabled? ? execution_context.dlq_writer : nil
     if @dynamic_routing
+      @dlq_writer = dlq_enabled? ? execution_context.dlq_writer : nil
       if @dlq_writer
         @logger.info('Dynamic event routing is enabled. Events that cannot be routed will be sent to the dead letter queue.')
       else
@@ -490,11 +497,11 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
       @last_stale_cleanup_cycle = Time.now
 
-      # Early-warning latch for high routing cardinality (dynamic mode only; 0 off).
-      @open_files_warning_threshold = @dynamic_routing ? dynamic_routing_open_files_warning_threshold : 0
-      @open_files_warning_active = false
-      # Enforced while the original events are still available for the DLQ.
-      @open_files_max = @dynamic_routing ? dynamic_routing_max_open_files.to_i : 0
+      if @dynamic_routing
+        @open_files_warning_threshold = dynamic_routing_open_files_warning_threshold
+        @open_files_warning_active = false
+        @open_files_max = dynamic_routing_max_open_files.to_i
+      end
 
       @flush_interval = @flush_interval.to_i
       if ingestion_mode == 'queued' && @flush_interval > 0
@@ -502,7 +509,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       end
 
       if ingestion_mode == 'queued' && (@stale_cleanup_type == 'interval') && (@stale_cleanup_interval > 0)
-        @cleaner = Interval.start(stale_cleanup_interval, -> { close_stale_files })
+        callback = @dynamic_routing ? -> { interval_cleanup } : -> { close_stale_files }
+        @cleaner = Interval.start(stale_cleanup_interval, callback)
       end
     rescue
       release_streaming_spool_lock
@@ -731,8 +739,27 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       return
     end
 
-    return receive_static_encoded(events_and_encoded) unless @dynamic_routing
+    encoded_by_path = Hash.new { |h, k| h[k] = [] }
 
+    events_and_encoded.each do |event, encoded|
+      file_output_path = event_path(event)
+      encoded_by_path[file_output_path] << encoded
+    end
+
+    @io_mutex.synchronize do
+      encoded_by_path.each do |path, chunks|
+        fd = open(path)
+        # append to the file
+        chunks.each { |chunk| fd.write(chunk) }
+        fd.flush unless @flusher && @flusher.alive?
+      end
+
+      close_stale_files if @stale_cleanup_type == 'events'
+    end
+  end
+
+  private
+  def receive_dynamic_encoded(events_and_encoded)
     encoded_by_path = Hash.new { |h, k| h[k] = [] }
     # Tally unroutable events by short, stable category so the per-batch warning
     # can show a breakdown (e.g. "2 missing or invalid table, 1 filename over
@@ -741,7 +768,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     # Shared workers must plan routes, reserve cap slots and open/write files
     # under one lock so concurrent batches cannot exceed the global writer cap.
-    @io_mutex.synchronize do
+    with_queued_handoff do |retired|
+      raise IOError, 'Kusto output is closing' if @closing
       # Optional hard cap on concurrently-open temp files. Free capacity first by
       # running any due stale-file cleanup, then snapshot the files that will
       # remain open, so a new route is only rejected when the cap is genuinely
@@ -750,7 +778,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       # skips all cap accounting below and preserves existing behaviour.
       planned_open = nil
       if @open_files_max > 0
-        close_stale_files_locked if @stale_cleanup_type == 'events'
+        close_stale_files_locked(retired) if @stale_cleanup_type == 'events'
         planned_open = {}
         @files.each_key { |open_path| planned_open[open_path] = true }
       end
@@ -780,69 +808,19 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
       log_unroutable_summary(unroutable_reasons)
 
-      write_encoded_by_path(encoded_by_path)
+      encoded_by_path.each do |path, chunks|
+        fd = open(path)
+        chunks.each { |chunk| fd.write(chunk) }
+        fd.flush unless @flusher && @flusher.alive?
+      end
 
       # Close any files that went stale in previous batches, then warn on the
       # files still open afterwards, so the high-cardinality signal reflects the
       # genuinely-carried set rather than files about to be closed this batch.
-      close_stale_files_locked if @stale_cleanup_type == 'events'
+      close_stale_files_locked(retired) if @stale_cleanup_type == 'events'
       warn_if_too_many_open_files
     end
   end
-
-  # Static outputs do not need dynamic cap accounting. Preserve parallel path
-  # preparation across pipeline workers, but never read writer state outside
-  # @io_mutex. Both collections below belong only to the receiving batch.
-  def receive_static_encoded(events_and_encoded)
-    encoded_by_path = Hash.new { |h, k| h[k] = [] }
-    if @create_if_deleted
-      events_and_encoded.each do |event, encoded|
-        path = prepare_static_path(event)
-        @logger.debug('Writing event to tmp file.', filename: path)
-        encoded_by_path[path] << encoded
-      end
-    else
-      # Do not group yet: distinct missing paths may converge on the failure
-      # file. Resolve deletion policy under the lock in original event order.
-      prepared = events_and_encoded.map { |event, encoded| [prepare_static_path(event), encoded] }
-    end
-
-    @io_mutex.synchronize do
-      if prepared
-        prepared.each do |path, encoded|
-          path = @failure_path if path != @failure_path && deleted?(path)
-          @logger.debug('Writing event to tmp file.', filename: path)
-          encoded_by_path[path] << encoded
-        end
-      end
-      write_encoded_by_path(encoded_by_path)
-      close_stale_files_locked if @stale_cleanup_type == 'events'
-    end
-  end
-  private :receive_static_encoded
-
-  # Only immutable configuration and this event are read here. Keep writer
-  # lookup and create_if_deleted decisions in the locked receive phase.
-  def prepare_static_path(event)
-    path = generate_filepath(event)
-    if @path_has_field_ref && !inside_file_root?(path)
-      @logger.warn('The event tried to write outside the files root, writing the event to the failure file', event: event, filename: @failure_path)
-      path = @failure_path
-    end
-    path
-  end
-  private :prepare_static_path
-
-  # Both queued receive paths hold @io_mutex here. Foreground storage errors
-  # must propagate rather than acknowledge unwritten events.
-  def write_encoded_by_path(encoded_by_path)
-    encoded_by_path.each do |path, chunks|
-      fd = open(path)
-      chunks.each { |chunk| fd.write(chunk) }
-      fd.flush unless @flusher && @flusher.alive?
-    end
-  end
-  private :write_encoded_by_path
 
   # Emits a single aggregated warning per batch summarising how many events could
   # not be routed and a breakdown by category (instead of one log line per
@@ -865,26 +843,23 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   public
   def close
+    # Static queued and streaming lifecycle retain the released ordering.
     @flusher.stop unless @flusher.nil?
     @cleaner.stop unless @cleaner.nil?
     if ingestion_mode == 'queued'
       @io_mutex.synchronize do
         @logger.debug('Close: closing files')
-
         @files.each do |path, fd|
           begin
             fd.close
             @logger.debug("Closed file #{path}", fd: fd)
-
-            @files.delete(path) if @dynamic_routing
-            kusto_send_file(@dynamic_routing ? fd.path : path)
+            kusto_send_file(path)
           rescue Exception => e
             @logger.error('Exception while flushing and closing files.', exception: e)
           end
         end
       end
     end
-
     begin
       @ingestor.stop unless @ingestor.nil?
     ensure
@@ -893,7 +868,50 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   end
 
   private
+  def close_dynamic
+    return if @close_mutex.nil? # Registration can reject the mode before lifecycle initialization.
+
+    @close_mutex.synchronize do
+      return if @closed
+
+      @io_mutex.synchronize { @closing = true }
+      @flusher.stop unless @flusher.nil?
+      @cleaner.stop unless @cleaner.nil?
+      if ingestion_mode == 'queued'
+        begin
+          with_queued_handoff do |retired|
+            @files.to_a.each do |path, fd|
+              begin
+                retire_file_locked(path, fd, retired)
+              rescue StandardError => e
+                @logger.error('Exception while flushing and closing files.', exception: e)
+              end
+            end
+          end
+        rescue StandardError => e
+          @logger.error('Exception submitting closed files; retained for recovery.', exception: e)
+        end
+        # A receiver may already have detached files and be executing caller-runs.
+        @io_mutex.synchronize { @handoffs_drained.wait(@io_mutex) while @pending_handoffs > 0 }
+      end
+
+      begin
+        @ingestor.stop unless @ingestor.nil?
+        @closed = true
+      ensure
+        release_streaming_spool_lock
+      end
+    end
+  end
+
+  private
   def inside_file_root?(log_path)
+    target_file = File.expand_path(log_path)
+    return target_file.start_with?("#{@file_root}/")
+  end
+
+  private
+  def inside_dynamic_file_root?(log_path)
     # Backslashes are separators on Windows, but literal filename characters on
     # POSIX. Reinterpreting them on POSIX could admit a sibling directory.
     target_file = File.expand_path(log_path)
@@ -902,27 +920,30 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   end
 
   private
-  def event_path(event, reasons = nil)
+  def event_path(event)
     file_output_path = generate_filepath(event)
     if path_with_field_ref? && !inside_file_root?(file_output_path)
-      # The event resolved to a path outside the files root. In dynamic mode this
-      # is just another unroutable event, so funnel it through the same handler
-      # (DLQ / drop) for one coherent policy; in static mode keep the historical
-      # behaviour of writing to the failure file.
-      return record_unroutable(event, 'tried to write outside the files root', 'outside files root', reasons) if @dynamic_routing
       @logger.warn('The event tried to write outside the files root, writing the event to the failure file', event: event, filename: @failure_path)
       file_output_path = @failure_path
-    elsif @dynamic_routing && (unroutable = unroutable_reason(file_output_path))
+    elsif !@create_if_deleted && deleted?(file_output_path)
+      file_output_path = @failure_path
+    end
+    @logger.debug('Writing event to tmp file.', filename: file_output_path)
+
+    file_output_path
+  end
+
+  private
+  def dynamic_event_path(event, reasons)
+    file_output_path = generate_filepath(event)
+    if path_with_field_ref? && !inside_file_root?(file_output_path)
+      return record_unroutable(event, 'tried to write outside the files root', 'outside files root', reasons)
+    elsif (unroutable = unroutable_reason(file_output_path))
       reason, category = unroutable
       return record_unroutable(event, reason, category, reasons)
-    elsif !@create_if_deleted && (!@dynamic_routing || cached?(file_output_path)) && deleted?(file_output_path)
-      # The temp file was deleted and we are told not to recreate it. In dynamic
-      # mode there is no usable failure file (it carries no routing target and
-      # cannot be ingested), so treat this as unroutable (DLQ / drop) to keep the
-      # invariant that dynamic mode never writes to @failure_path. Static mode
-      # keeps the historical failure-file behaviour.
-      return record_unroutable(event, 'temporary file was deleted and create_if_deleted is false', 'temp file deleted', reasons) if @dynamic_routing
-      file_output_path = @failure_path
+    elsif !@create_if_deleted && cached?(file_output_path) && deleted?(file_output_path)
+      # Dynamic fallback files cannot carry a routing target; use DLQ / drop.
+      return record_unroutable(event, 'temporary file was deleted and create_if_deleted is false', 'temp file deleted', reasons)
     end
     @logger.debug('Writing event to tmp file.', filename: file_output_path)
 
@@ -978,27 +999,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   private
   def generate_filepath(event)
-    return event.sprintf(@path) unless @dynamic_routing
-
-    # Resolve the user path (for time-based rotation) and each routing target
-    # separately, then percent-encode each target so the file name is safe and
-    # the marker decodes unambiguously. Normalize an absent optional mapping
-    # BEFORE grouping, cap accounting and filename-budget validation. Other
-    # unresolved/invalid values survive for classify_routing_target to reject.
-    prefix = event.sprintf(@path)
-    database = self.class.encode_routing_segment(event.sprintf(@routing_database))
-    table = self.class.encode_routing_segment(event.sprintf(@routing_table))
-    resolved_mapping = @routing_mapping.nil? ? '' : event.sprintf(@routing_mapping)
-    # A present value can equal its template; only a missing/null field is absent.
-    if resolved_mapping == @routing_mapping &&
-       self.class.unresolved_optional_mapping?(@routing_mapping) &&
-       event.get(@routing_mapping[2...-1]).nil?
-      resolved_mapping = ''
-    end
-    mapping = self.class.encode_routing_segment(resolved_mapping)
-    # @routing_owner_tag (before the marker) stamps the file as ours for recovery;
-    # the marker and its encoded segments stay contiguous so decoding is unchanged.
-    "#{prefix}#{@routing_owner_tag}#{ROUTING_MARKER}#{database}~#{table}~#{mapping}"
+    event.sprintf(@path)
   end
 
   private
@@ -1048,17 +1049,10 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     end
   end
 
-  # The interval cleaner shares writer state with receive workers. Mutex is not
-  # reentrant; callers already holding it must use close_stale_files_locked.
+  # Event cleanup runs under the receive lock; interval cleanup does not acquire
+  # it, as in the released static lifecycle. Deterministic paths remain mutable.
   private
   def close_stale_files
-    @io_mutex.synchronize { close_stale_files_locked }
-  end
-
-  # Caller holds @io_mutex. Retire inactive writers and queue their files for
-  # ingestion. Interval-triggered cleanup also uploads buffers when input is idle.
-  private
-  def close_stale_files_locked
     now = Time.now
     return unless now - @last_stale_cleanup_cycle >= @stale_cleanup_interval
 
@@ -1069,17 +1063,101 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       @logger.info("Closing file #{path}")
       fd.close
       @files.delete(path)
-      # Observe the low-water mark even if the next batch immediately refills
-      # the cache, or this upload handoff raises. The caller holds @io_mutex.
-      if @open_files_warning_active && @files.size < @open_files_warning_threshold
-        @open_files_warning_active = false
-      end
 
-      kusto_send_file(@dynamic_routing ? fd.path : path)
+      kusto_send_file(path)
     end
     # mark all files as inactive, a call to write will mark them as active again
     @files.each { |path, fd| fd.active = false }
     @last_stale_cleanup_cycle = now
+  end
+
+  private
+  def interval_cleanup
+    close_stale_files
+  rescue StandardError => e
+    @logger.error('Interval cleanup failed; files retained for recovery.', exception: e)
+  end
+
+  # The batch owns its detached paths; no second queue or uploader thread is added.
+  # Submission may run synchronously, so it must happen outside the writer mutex.
+  private
+  def with_queued_handoff
+    retired = []
+    primary_error = nil
+    begin
+      @io_mutex.synchronize { yield retired }
+    rescue Exception => e # Preserve interrupts and foreground failures through handoff.
+      primary_error = e
+      raise
+    ensure
+      begin
+        submit_retired_files(retired)
+      rescue StandardError => e
+        raise if primary_error.nil?
+        @logger.error('Upload handoff also failed; files retained for recovery.', exception: e)
+      end
+    end
+  end
+
+  private
+  def submit_retired_files(retired)
+    return if retired.empty?
+
+    failures = []
+    begin
+      retired.each do |path|
+        begin
+          kusto_send_file(path)
+        rescue StandardError => e
+          @logger.error('Failed to submit retired file; retained for recovery.', path: path, exception: e)
+          failures << e
+        end
+      end
+    ensure
+      # Even an interrupt must release ownership of the remaining recoverable files.
+      @io_mutex.synchronize do
+        @pending_handoffs -= retired.length
+        @handoffs_drained.broadcast if @pending_handoffs.zero?
+      end
+    end
+    raise failures.first unless failures.empty?
+  end
+
+  # Close and detach under the writer lock before another event can reuse the key.
+  private
+  def retire_file_locked(path, fd, retired)
+    fd.close
+    @files.delete(path)
+    retired << fd.path
+    @pending_handoffs += 1
+  end
+
+  # Caller holds @io_mutex. Upload handoff is deferred until the lock is released.
+  private
+  def close_stale_files_locked(retired)
+    now = Time.now
+    return unless now - @last_stale_cleanup_cycle >= @stale_cleanup_interval
+
+    @logger.debug('Starting stale files cleanup cycle', files: @files)
+    inactive_files = @files.select { |path, fd| not fd.active }
+    @logger.debug("#{inactive_files.count} stale files found", inactive_files: inactive_files)
+    failures = []
+    inactive_files.each do |path, fd|
+      @logger.info("Closing file #{path}")
+      begin
+        retire_file_locked(path, fd, retired)
+      rescue StandardError => e
+        failures << e
+      ensure
+        if @open_files_warning_active && @files.size < @open_files_warning_threshold
+          @open_files_warning_active = false
+        end
+      end
+    end
+    # mark all files as inactive, a call to write will mark them as active again
+    @files.each { |path, fd| fd.active = false }
+    @last_stale_cleanup_cycle = now
+    raise failures.first unless failures.empty?
   end
 
   private
@@ -1089,17 +1167,11 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   private
   def deleted?(path)
-    path = @files[path].path if @dynamic_routing && cached?(path)
     !File.exist?(path)
   end
 
   private
   def open(path)
-    if @dynamic_routing && cached?(path) && (@files[path].closed? || deleted?(path))
-      # Do not leak an externally deleted descriptor or reuse a closed one.
-      @files[path].close unless @files[path].closed?
-      @files.delete(path)
-    end
     return @files[path] if !deleted?(path) && cached?(path)
 
     if deleted?(path)
@@ -1123,8 +1195,6 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       end
     end
 
-    return @files[path] = open_dynamic_file(path) if @dynamic_routing
-
     # work around a bug opening fifos (bug JRUBY-6280)
     stat = begin
              File.stat(path)
@@ -1138,7 +1208,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
           else
             File.new(path, 'a+')
           end
-    @files[path] = IOWriter.new(fd, path)
+    @files[path] = IOWriter.new(fd)
   end
 
   private
@@ -1159,7 +1229,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       retry if attempts < 5
       raise
     end
-    IOWriter.new(io, physical_path)
+    DynamicIOWriter.new(io, physical_path)
   end
 
   private
@@ -1175,6 +1245,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     begin
       return unless Dir.exist?(new_path)
+      paths = Find.find(new_path)
       @logger.info("Going to recover old files in path #{new_path}")
 
       # In dynamic mode the database/table are not known up-front, so recover any
@@ -1183,19 +1254,20 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       # database/table are Regexp.escaped so values with metacharacters (e.g. dots)
       # match literally. Restrict to regular files so a directory whose name
       # happens to match is never sent to ingest.
-      old_files = if @dynamic_routing
-                    # Reject foreign owners and retain invalid owned files.
-                    Find.find(new_path).select do |p|
-                      next false unless File.file?(p) && !File.symlink?(p) && dynamic_temp_file_owned_by_this_output?(p)
-                      next true unless self.class.decode_routing_target(p).nil?
+      suffix = /\.#{Regexp.escape(database)}\.#{Regexp.escape(table)}\z/ unless @dynamic_routing
+      old_files = paths.select do |p|
+        if File.directory?(p) && File.basename(p).match?(/\A\.kusto-retired-[0-9a-f]{16}-/)
+          @logger.warn('Skipping retired static spool from an unreleased layout; manual replay required.', path: p)
+          Find.prune
+        end
+        next false unless File.file?(p)
+        next p =~ suffix unless @dynamic_routing
+        next false if File.symlink?(p) || !dynamic_temp_file_owned_by_this_output?(p)
+        next true unless self.class.decode_routing_target(p).nil?
 
-                      @logger.warn('Ignoring invalid dynamic routing file; retained for manual recovery.', path: p)
-                      false
-                    end
-                  else
-                    suffix = /\.#{Regexp.escape(database)}\.#{Regexp.escape(table)}\z/
-                    Find.find(new_path).select { |p| File.file?(p) && p =~ suffix }
-                  end
+        @logger.warn('Ignoring invalid dynamic routing file; retained for manual recovery.', path: p)
+        false
+      end
       @logger.info("Found #{old_files.length} old file(s), sending them now...")
 
       old_files.each do |file|
@@ -1378,11 +1450,8 @@ end
 
 # wrapper class
 class IOWriter
-  attr_reader :path
-
-  def initialize(io, path = nil)
+  def initialize(io)
     @io = io
-    @path = path
   end
 
   def write(*args)
@@ -1404,3 +1473,5 @@ class IOWriter
   end
   attr_accessor :active
 end
+
+require 'logstash/outputs/kusto/dynamic_routing'

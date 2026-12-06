@@ -27,6 +27,7 @@ describe LogStash::Outputs::Kusto, 'dynamic routing safety' do
       'path' => "#{@directory}/out-%{+YYYY-MM-dd-HH-mm}",
       'ingest_url' => 'https://ingest-test.kusto.windows.net',
       'app_id' => 'test-app', 'app_key' => 'test-key', 'app_tenant' => 'test-tenant',
+      'dynamic_event_routing' => true,
       'database' => '%{[target_database]}', 'table' => '%{[kusto_table]}',
       'json_mapping' => '%{[@metadata][mapping]}', 'flush_interval' => 0, 'recovery' => false
     }.merge(overrides))
@@ -165,7 +166,8 @@ describe LogStash::Outputs::Kusto, 'dynamic routing safety' do
     end
 
     it 'does not impose the dynamic filename budget on legacy static outputs' do
-      plugin = output('database' => 'db', 'table' => 'A' * 100, 'json_mapping' => nil)
+      plugin = output('database' => 'db', 'table' => 'A' * 100, 'json_mapping' => nil,
+                      'dynamic_event_routing' => false)
 
       expect(plugin.instance_variable_get(:@dynamic_routing)).to be(false)
     end
@@ -715,7 +717,8 @@ describe LogStash::Outputs::Kusto, 'dynamic routing safety' do
   %w[static dynamic].each do |mode|
     %i[open write flush].each do |operation|
       it "propagates #{mode} #{operation} failures instead of acknowledging unwritten events" do
-        overrides = mode == 'static' ? { 'database' => 'db', 'table' => 'orders', 'json_mapping' => 'map' } : {}
+        overrides = mode == 'static' ? { 'database' => 'db', 'table' => 'orders', 'json_mapping' => 'map',
+                                        'dynamic_event_routing' => false } : {}
         plugin = output(overrides)
         writer = double('failed writer', write: nil, flush: nil)
         allow(plugin).to receive(:open).and_return(writer)
