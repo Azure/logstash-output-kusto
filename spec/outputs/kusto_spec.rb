@@ -263,6 +263,28 @@ describe LogStash::Outputs::Kusto do
       end
     end
 
+    it 'skips symlinks when recovering queued files' do
+      skip 'Windows symlink creation requires elevated privileges' if Gem.win_platform?
+
+      Dir.mktmpdir('kusto-queued-recovery') do |directory|
+        directory = File.realpath(directory)
+        regular_file = File.join(directory, '2024.mydatabase.mytable')
+        File.write(regular_file, "{\"id\":1}\n")
+        outside_file = File.join(directory, 'outside.json')
+        File.write(outside_file, "{\"id\":\"forged\"}\n")
+        File.symlink(outside_file, File.join(directory, 'link.mydatabase.mytable'))
+        ingestor = instance_double(LogStash::Outputs::Kusto::Ingestor, upload_async: nil, stop: nil)
+        allow(LogStash::Outputs::Kusto::Ingestor).to receive(:new).and_return(ingestor)
+        kusto = described_class.new(options.merge('path' => "#{directory}/%{+YYYY}"))
+
+        kusto.register
+
+        expect(ingestor).to have_received(:upload_async).once
+        expect(ingestor).to have_received(:upload_async).with(regular_file, true)
+        kusto.close
+      end
+    end
+
     it 'rejects a non-positive streaming request size' do
       kusto = described_class.new(options.merge(
         'ingestion_mode' => 'streaming',
