@@ -5,6 +5,7 @@ require 'logstash/namespace'
 require 'logstash/errors'
 
 require 'logstash/outputs/kusto/ingestor'
+require 'logstash/outputs/kusto/spool_trust'
 require 'logstash/outputs/kusto/interval'
 require 'logstash/outputs/kusto/streaming_chunker'
 
@@ -16,6 +17,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   concurrency :shared
 
   FIELD_REF = /%\{[^}]+\}/
+  # Queued output files are appended to without following symlinks or blocking on special files.
+  QUEUED_WRITER_OPEN_FLAGS = %i[NOFOLLOW NONBLOCK].reduce(File::WRONLY | File::APPEND | File::CREAT) do |flags, name|
+    File.const_defined?(name) ? flags | File.const_get(name) : flags
+  end
+
+  class UnsafeQueuedOutputFileError < StandardError; end
 
   attr_reader :failure_path
 
@@ -171,6 +178,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
                    else
                      File.dirname(path)
                    end
+      @queued_dir_mode = queued_directory_mode
+      @queued_spool_root = queued_spool_root
+      use_canonical_spool_root(verified_queued_spool_root)
       @failure_path = File.join(@file_root, @filename_failure)
     else
       validate_streaming_config
@@ -237,7 +247,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
         streaming_retry_backoff_seconds.to_f,
         nil,
         nil,
-        ingestion_mode == 'streaming' ? @streaming_metric : nil
+        ingestion_mode == 'streaming' ? @streaming_metric : nil,
+        ingestion_mode == 'queued' ? @queued_spool_root : nil
       )
 
       if recovery
@@ -394,7 +405,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     @io_mutex.synchronize do
       encoded_by_path.each do |path, chunks|
-        fd = open(path)
+        fd = queued_writer(path)
+        next if fd.nil?
+
         # append to the file
         chunks.each { |chunk| fd.write(chunk) }
         fd.flush unless @flusher && @flusher.alive?
@@ -532,33 +545,40 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     dir = File.dirname(path)
     if !Dir.exist?(dir)
       @logger.info('Creating directory', directory: dir)
-      if @dir_mode != -1
-        FileUtils.mkdir_p(dir, mode: @dir_mode)
-      else
-        FileUtils.mkdir_p(dir)
-      end
+      FileUtils.mkdir_p(dir, mode: @queued_dir_mode)
     end
 
-    # work around a bug opening fifos (bug JRUBY-6280)
-    stat = begin
-             File.stat(path)
-           rescue
-             nil
-           end
-    fd =  if stat && stat.ftype == 'fifo' && LogStash::Environment.jruby?
-            java.io.FileWriter.new(java.io.File.new(path))
-          elsif @file_mode != -1
-            File.new(path, 'a+', @file_mode)
-          else
-            File.new(path, 'a+')
-          end
-          # fd = if @file_mode != -1
-          #         File.new(path, 'a+', @file_mode)
-          #       else
-          #         File.new(path, 'a+')
-          #       end
-        #  end
+    fd = File.new(path, QUEUED_WRITER_OPEN_FLAGS, @file_mode == -1 ? 0o666 : @file_mode)
+    begin
+      stat = fd.stat
+      raise UnsafeQueuedOutputFileError, 'not a regular file' unless stat.file?
+      raise UnsafeQueuedOutputFileError, 'file has multiple hard links' unless stat.nlink == 1
+      unless Gem.win_platform? || stat.uid == Process.euid
+        raise UnsafeQueuedOutputFileError, "file is owned by uid #{stat.uid}, not by the Logstash user"
+      end
+    rescue StandardError
+      fd.close
+      raise
+    end
     @files[path] = IOWriter.new(fd)
+  end
+
+  # Opens a queued output file, routing events to the failure file if the target is unsafe.
+  # ELOOP/EMLINK come from NOFOLLOW on a symlink, ENXIO from a named pipe and EISDIR from a directory;
+  # other errors propagate.
+  private
+  def queued_writer(path)
+    open(trusted_queued_path(path))
+  rescue UnsafeQueuedOutputFileError, Errno::ELOOP, Errno::EMLINK, Errno::ENXIO, Errno::EISDIR => e
+    if path == @failure_path
+      @logger.error('Dropping events because the failure file cannot be opened safely.',
+                    exception: e.class, message: e.message, path: path)
+      return nil
+    end
+
+    @logger.error('Cannot safely open queued output file, writing the events to the failure file instead.',
+                  exception: e.class, message: e.message, path: path, filename: @failure_path)
+    queued_writer(@failure_path)
   end
 
   private
@@ -566,32 +586,99 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @ingestor.upload_async(file_path, delete_temp_files)
   end
 
+  # Directories created for queued files must not be writable by group or other users.
+  private
+  def queued_directory_mode
+    return 0o750 if @dir_mode == -1
+
+    mode = @dir_mode.to_i
+    if (mode & 0o022).positive?
+      @logger.warn('Ignoring group and world write bits in dir_mode for queued ingestion.', dir_mode: format('%o', mode))
+    end
+    mode & ~0o022
+  end
+
+  # The static part of the expanded path: the directory before the first sprintf placeholder.
+  private
+  def queued_spool_root
+    placeholder = @path.index(FIELD_REF)
+    prefix = placeholder.nil? ? @path : @path[0...placeholder]
+    root = prefix.end_with?(File::SEPARATOR) ? prefix.chomp(File::SEPARATOR) : File.dirname(prefix)
+    root.empty? ? File::SEPARATOR : root
+  end
+
+  # Queued files are uploaded and deleted by name, so the spool root and its ancestors must not be
+  # writable by other users. The root is created first so a directory pre-created by someone else is
+  # caught, then its canonical path is verified; symbolic links in the configured path must be trusted too.
+  private
+  def verified_queued_spool_root
+    problem = begin
+                FileUtils.mkdir_p(@queued_spool_root, mode: @queued_dir_mode)
+                canonical_root = File.realpath(@queued_spool_root)
+                SpoolTrust.symlink_problem(@queued_spool_root) || SpoolTrust.chain_problem(canonical_root)
+              rescue SystemCallError => e
+                "#{@queued_spool_root} cannot be created or resolved: #{e.message}"
+              end
+    return canonical_root if problem.nil?
+
+    raise LogStash::ConfigurationError,
+          "The queued ingestion spool directory is not trusted: #{problem}. " \
+          'The spool directory and every parent directory must be owned by the Logstash user or root and ' \
+          'must not be writable by group or other users (root-owned sticky parents such as /tmp are allowed), ' \
+          'and symbolic links in the path must be owned by the Logstash user or root. ' \
+          "Fix the ownership or permissions (for example chmod go-w) or choose a private path (path => #{path})."
+  end
+
+  # Use only the verified canonical root for queued files so the configured path is never resolved again.
+  private
+  def use_canonical_spool_root(canonical_root)
+    @path = canonical_root + @path[@queued_spool_root.length..-1]
+    @queued_spool_root = canonical_root
+    @file_root = canonical_root
+  end
+
+  # Existing subdirectories below the root are only reused if they pass the same trust rules.
+  private
+  def trusted_queued_path(path)
+    return path if cached?(path)
+
+    problem = SpoolTrust.below_root_problem(@queued_spool_root, File.dirname(path), allow_missing: true)
+    return path if problem.nil?
+
+    @logger.error('Not writing to an untrusted spool subdirectory, writing the events to the failure file instead.',
+                  problem: problem, path: path, filename: @failure_path)
+    @failure_path
+  end
+
   private
   def recover_past_files
     require 'find'
 
-    # we need to find the last "regular" part in the path before any dynamic vars
-    path_last_char = @path.length - 1
+    @logger.info("Going to recover old files in path #{@queued_spool_root}")
+    old_files = []
+    Find.find(@queued_spool_root) do |p|
+      stat = begin
+               File.lstat(p)
+             rescue SystemCallError
+               next
+             end
+      if stat.directory?
+        problem = SpoolTrust.below_root_problem(@queued_spool_root, p)
+        next if problem.nil?
 
-    pattern_start = @path.index('%') || path_last_char
-    last_folder_before_pattern = @path.rindex('/', pattern_start) || path_last_char
-    new_path = path[0..last_folder_before_pattern]
-    
-    begin
-      return unless Dir.exist?(new_path)
-      @logger.info("Going to recover old files in path #{@new_path}")
-      
-      old_files = Find.find(new_path).select do |p|
-        /.*\.#{database}\.#{table}$/ =~ p && File.file?(p) && !File.symlink?(p)
+        @logger.error('Skipping recovery from an untrusted spool subdirectory.', problem: problem, path: p)
+        Find.prune
+      elsif stat.file? && /.*\.#{database}\.#{table}$/ =~ p
+        old_files << p
       end
-      @logger.info("Found #{old_files.length} old file(s), sending them now...")
-
-      old_files.each do |file|
-        kusto_send_file(file)
-      end
-    rescue Errno::ENOENT => e
-      @logger.warn('No such file or directory', exception: e.class, message: e.message, path: new_path, backtrace: e.backtrace)
     end
+    @logger.info("Found #{old_files.length} old file(s), sending them now...")
+
+    old_files.each do |file|
+      kusto_send_file(file)
+    end
+  rescue Errno::ENOENT => e
+    @logger.warn('No such file or directory', exception: e.class, message: e.message, path: @queued_spool_root, backtrace: e.backtrace)
   end
 
   private

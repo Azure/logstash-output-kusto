@@ -3,6 +3,7 @@ require_relative "../../spec_helpers.rb"
 require 'logstash/outputs/kusto'
 require 'logstash/outputs/kusto/ingestor'
 require 'tempfile'
+require 'tmpdir'
 
 describe LogStash::Outputs::Kusto::Ingestor do
 
@@ -502,6 +503,127 @@ describe LogStash::Outputs::Kusto::Ingestor do
       expect(File).not_to receive(:open)
 
       expect { allocated.send(:fsync_directory, 'C:/spool') }.not_to raise_error
+    end
+  end
+
+  describe '#upload_async with queued ingestion' do
+    let(:queued_client) { double('queued client') }
+    let(:threadpool) { Concurrent::ThreadPoolExecutor.new(min_threads: 1, max_threads: 1, max_queue: 10) }
+    let(:ingested) { [] }
+
+    around do |example|
+      Dir.mktmpdir('kusto-queued-root') do |root|
+        Dir.mktmpdir('kusto-queued-outside') do |outside|
+          @root = File.realpath(root)
+          @outside = File.realpath(outside)
+          example.run
+        end
+      end
+    end
+
+    before do
+      allow(queued_client).to receive(:ingestFromFile) do |source, _properties|
+        ingested << [source.getFilePath, File.read(source.getFilePath)]
+        nil
+      end
+    end
+
+    after { threadpool.kill }
+
+    def upload_through_worker(path)
+      ingestor = described_class.new(
+        ingest_url, app_id, app_key, app_tenant, managed_identity, cliauth, database, table, json_mapping,
+        true, proxy_host, proxy_port, proxy_protocol, logger, threadpool, 'queued', 2, 1, queued_client,
+        nil, nil, @root
+      )
+      ingestor.upload_async(path, true)
+      threadpool.shutdown
+      expect(threadpool.wait_for_termination(10)).to be(true)
+    end
+
+    def queued_path
+      File.join(@root, 'events.mydatabase.mytable')
+    end
+
+    it 'ingests a regular file by its path and deletes it' do
+      File.write(queued_path, "{\"id\":1}\n")
+
+      upload_through_worker(queued_path)
+
+      expect(ingested).to eq([[queued_path, "{\"id\":1}\n"]])
+      expect(File.exist?(queued_path)).to be(false)
+    end
+
+    context 'with unsafe files' do
+      before { skip 'POSIX file types are not exercised on Windows' if Gem.win_platform? }
+
+      def expect_refused
+        expect(queued_client).not_to have_received(:ingestFromFile)
+        expect(logger).to have_received(:error).with('Refusing to ingest unsafe file.', anything)
+      end
+
+      it 'refuses a symlink' do
+        target = File.join(@outside, 'secret')
+        File.write(target, "secret\n")
+        File.symlink(target, queued_path)
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+        expect(File.read(target)).to eq("secret\n")
+      end
+
+      it 'refuses a named pipe without blocking' do
+        File.mkfifo(queued_path)
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+      end
+
+      it 'refuses a hard-linked file' do
+        File.write(File.join(@root, 'other'), "secret\n")
+        File.link(File.join(@root, 'other'), queued_path)
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+      end
+
+      it 'ingests a file in a private subdirectory' do
+        Dir.mkdir(File.join(@root, '2024'), 0o700)
+        path = File.join(@root, '2024', 'events.mydatabase.mytable')
+        File.write(path, "{\"id\":1}\n")
+
+        upload_through_worker(path)
+
+        expect(ingested).to eq([[path, "{\"id\":1}\n"]])
+        expect(File.exist?(path)).to be(false)
+      end
+
+      it 'refuses a file in a group-writable subdirectory below the root' do
+        shared = File.join(@root, 'shared')
+        Dir.mkdir(shared)
+        File.chmod(0o775, shared)
+        path = File.join(shared, 'events.mydatabase.mytable')
+        File.write(path, "{\"id\":1}\n")
+
+        upload_through_worker(path)
+
+        expect_refused
+        expect(File.exist?(path)).to be(true)
+      end
+
+      it 'refuses a file reached through a symlinked directory outside the root' do
+        File.write(File.join(@outside, 'events.mydatabase.mytable'), "secret\n")
+        File.symlink(@outside, File.join(@root, 'linked'))
+        path = File.join(@root, 'linked', 'events.mydatabase.mytable')
+
+        upload_through_worker(path)
+
+        expect_refused
+        expect(File.exist?(path)).to be(true)
+      end
     end
   end
 
