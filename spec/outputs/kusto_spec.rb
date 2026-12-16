@@ -656,6 +656,44 @@ describe LogStash::Outputs::Kusto do
         end
       end
 
+      context 'when the Windows spool cannot be verified' do
+        it 'refuses to start on Windows unless allow_unverified_spool is set' do
+          Dir.mktmpdir('kusto-queued-windows') do |directory|
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{File.realpath(directory)}/%{+YYYY}"))
+
+            expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /allow_unverified_spool => true/)
+            expect(LogStash::Outputs::Kusto::Ingestor).not_to have_received(:new)
+          end
+        end
+
+        it 'starts with a warning on Windows when allow_unverified_spool is set' do
+          Dir.mktmpdir('kusto-queued-windows') do |directory|
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{File.realpath(directory)}/%{+YYYY}",
+                                                      'allow_unverified_spool' => true))
+            logger = kusto.instance_variable_get(:@logger)
+            allow(logger).to receive(:warn)
+
+            kusto.register
+
+            expect(logger).to have_received(:warn).with(/not performed on Windows/, anything)
+            kusto.close
+          end
+        end
+
+        it 'ignores allow_unverified_spool on other platforms' do
+          Dir.mktmpdir('kusto-queued-windows') do |directory|
+            directory = File.realpath(directory)
+            File.chmod(0o777, directory)
+            allow(Gem).to receive(:win_platform?).and_return(false)
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{+YYYY}", 'allow_unverified_spool' => true))
+
+            expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /is writable by group or other users/)
+          end
+        end
+      end
+
       it 'uses the canonical root reached by the verified traversal' do
         Dir.mktmpdir('kusto-queued-canonical') do |directory|
           directory = File.realpath(directory)

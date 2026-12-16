@@ -633,6 +633,21 @@ describe LogStash::Outputs::Kusto::Ingestor do
         expect(File.exist?(queued_path)).to be(true)
       end
 
+      it 'leaves an unreadable file owned by the Logstash user on disk without retrying' do
+        File.write(queued_path, "{\"id\":1}\n")
+        File.chmod(0o200, queued_path)
+        # Root can read a 0200 file, so force the permission error the Logstash user would get.
+        allow(File).to receive(:open).and_call_original
+        allow(File).to receive(:open).with(queued_path, anything).and_raise(Errno::EACCES)
+
+        upload_through_worker(queued_path)
+
+        expect(queued_client).not_to have_received(:ingestFromFile)
+        expect(logger).to have_received(:error)
+          .with('Permission denied for queued file; leaving it on disk without retrying.', anything)
+        expect(File.exist?(queued_path)).to be(true)
+      end
+
       it 'refuses a foreign-owned file that cannot be opened without retrying' do
         File.write(queued_path, "{\"id\":1}\n")
         allow(File).to receive(:open).and_call_original

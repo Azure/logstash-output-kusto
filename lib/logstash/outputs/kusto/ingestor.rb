@@ -232,6 +232,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       @logger.debug("File #{path} sent to kusto.")
     rescue UnsafeQueuedFileError, Errno::ELOOP => e
       @logger.error('Refusing to ingest unsafe file.', exception: e.class, message: e.message, path: path)
+    rescue Errno::EACCES => e
+      @logger.error('Permission denied for queued file; leaving it on disk without retrying.',
+                    exception: e.class, message: e.message, path: path)
     rescue Errno::ENOENT => e
       @logger.error("File doesn't exist! Unrecoverable error.", exception: e.class, message: e.message, path: path, backtrace: e.backtrace)
     rescue Java::JavaNioFile::NoSuchFileException => e
@@ -263,7 +266,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     rescue Errno::ELOOP, Errno::EMLINK, Errno::ENXIO, Errno::EISDIR => e
       raise UnsafeQueuedFileError, "#{e.class}: #{e.message}"
     rescue Errno::EACCES
-      # Permission denied on a file that is known to be unsafe is refused instead of retried.
+      # Permission denied on a file that is known to be unsafe is refused; any other EACCES is not retried.
       problem = begin
                   SpoolTrust.file_problem(File.lstat(path))
                 rescue SystemCallError

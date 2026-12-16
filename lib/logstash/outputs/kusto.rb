@@ -75,6 +75,11 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   # If `false`, the plugin will disregard temp files found
   config :recovery, validate: :boolean, default: true
 
+  # Queued ingestion cannot verify spool directory ownership and permissions on Windows, so it refuses to
+  # start there unless this is set to `true`. Only enable it after restricting the spool directory ACLs to
+  # the Logstash user and administrators. Has no effect on other platforms.
+  config :allow_unverified_spool, validate: :boolean, default: false
+
   
   # The Kusto endpoint for ingestion related communication. You can see it on the Azure Portal.
   config :ingest_url, validate: :string, required: true
@@ -162,6 +167,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     if ingestion_mode == 'queued'
       raise LogStash::ConfigurationError, 'path is required for queued ingestion.' if path.nil? || path.empty?
+      if Gem.win_platform? && !allow_unverified_spool
+        raise LogStash::ConfigurationError,
+              'Queued ingestion cannot verify the spool directory ownership and permissions on Windows. ' \
+              'Restrict the spool directory ACLs to the Logstash user and administrators, then set ' \
+              "allow_unverified_spool => true to start (path => #{path})."
+      end
 
       # TODO: add id to the tmp path to support multiple outputs of the same type.
       # TODO: Fix final_mapping when dynamic routing is supported
