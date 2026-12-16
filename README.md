@@ -283,6 +283,13 @@ Notes and caveats:
   by the now-dynamic output. Drain the pipeline before switching, or briefly
   redeploy the previous static configuration to flush them, or resend them
   manually.
+- **Rollback (dynamic → static).** `dynamic_event_routing` is a Logstash output
+  setting, not an ADX cluster switch. Stop input and drain the dynamic spool
+  with the configuration that wrote it. Restore the known-good static outputs
+  (literal database, table and effective mapping), then reload or restart the
+  Logstash pipeline. Static recovery does not replay dynamic generations. If an
+  outage prevents draining, preserve the isolated spool for later recovery with
+  its original dynamic configuration; do not delete the backlog.
 - **Routing only validates the *format* of the target, not its *existence*.** A
   syntactically valid but non-existent (e.g. mistyped) `database`/`table`/`json_mapping`
   passes local validation. Check that the destination exists and the output's

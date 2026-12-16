@@ -102,9 +102,9 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
 
   # A regressed implementation can strand a count after this fixture's only receiver has died.
   # Reset it only on failure, after the assertions, so teardown can close files and the real executor.
-  def clear_orphaned_test_batch(plugin, receiver)
-    if receiver && !receiver.alive? && plugin.instance_variable_get(:@active_batches).positive?
-      plugin.instance_variable_set(:@active_batches, 0)
+  def clear_orphaned_test_count(plugin, worker, counter)
+    if worker && !worker.alive? && !plugin.instance_variable_get(counter).zero?
+      plugin.instance_variable_set(counter, 0)
     end
   end
 
@@ -383,7 +383,7 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     expect(received).to be_empty
     expect(client).to have_received(:close).once
   ensure
-    clear_orphaned_test_batch(plugin, receiver)
+    clear_orphaned_test_count(plugin, receiver, :@active_batches)
   end
 
   it 'releases the batch when a worker is killed while reacquiring the writer mutex after a write' do
@@ -419,7 +419,7 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     expect(received.pop).to eq([fd.path, "7\n"])
     expect(client).to have_received(:close).once
   ensure
-    clear_orphaned_test_batch(plugin, receiver)
+    clear_orphaned_test_count(plugin, receiver, :@active_batches)
   end
 
   %i[format write].each do |stage|
@@ -561,6 +561,103 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     expect(paths.map { |path| File.binread(path) }).to eq(["0\n", "1\n"])
     allow(plugin).to receive(:kusto_send_file).and_call_original
     finish(worker { plugin.close })
+  end
+
+  %i[kill interrupt].each do |cancel|
+    it "releases a submitted handoff when #{cancel} arrives while reacquiring the mutex" do
+      plugin = output('stale_cleanup_type' => 'events')
+      write(plugin, 1)
+      retired = writer(plugin)
+      retired.active = false
+      mutex = plugin.instance_variable_get(:@io_mutex)
+      posted, resume, reacquiring = Queue.new, barrier, Queue.new
+      allow(plugin).to receive(:kusto_send_file).and_wrap_original do |post, path|
+        post.call(path).tap do
+          Thread.current[:releasing_handoff] = true
+          posted << true
+          resume.pop
+        end
+      end
+      allow(mutex).to receive(:synchronize).and_wrap_original do |lock, &section|
+        if Thread.current[:releasing_handoff]
+          Thread.current[:releasing_handoff] = false
+          reacquiring << true
+        end
+        lock.call(&section)
+      end
+      receiver = worker do
+        begin
+          plugin.multi_receive_encoded([])
+        rescue Interrupt
+          :interrupted
+        end
+      end
+      await(posted)
+      expect(await(received)).to eq([retired.path, "1\n"])
+      mutex.synchronize do
+        resume << true
+        await(reacquiring)
+        cancel == :kill ? receiver.kill : receiver.raise(Interrupt, 'cancel handoff')
+        receiver.join(0.1) # Keep the real mutex contended as the interrupt arrives.
+      end
+      outcome = finish(receiver)
+      expect(outcome).to eq(:interrupted) if cancel == :interrupt
+      expect(plugin.instance_variable_get(:@pending_handoffs)).to eq(0)
+      finish(worker { plugin.close })
+      expect(client).to have_received(:close).once
+      expect(received).to be_empty
+    ensure
+      clear_orphaned_test_count(plugin, receiver, :@pending_handoffs)
+    end
+  end
+
+  it 'registers a detached generation and its pending count together even when killed' do
+    plugin = output('delete_temp_files' => false)
+    write(plugin, 1)
+    fd = writer(plugin)
+    fd.active = false
+    appended, resume = Queue.new, barrier
+    allow(plugin).to receive(:retire_file_locked).and_wrap_original do |retire, path, writer, retired|
+      allow(retired).to receive(:<<).and_wrap_original do |append, physical_path|
+        append.call(physical_path).tap { appended << true; resume.pop }
+      end
+      retire.call(path, writer, retired)
+    end
+    cleaner = worker { plugin.send(:close_stale_files) }
+    await(appended)
+    cleaner.kill
+    resume << true
+    finish(cleaner)
+
+    expect(plugin.instance_variable_get(:@pending_handoffs)).to eq(0)
+    expect(plugin.instance_variable_get(:@files)).to be_empty
+    expect(fd.closed?).to be(true)
+    expect(File.binread(fd.path)).to eq("1\n")
+    finish(worker { plugin.close })
+  ensure
+    clear_orphaned_test_count(plugin, cleaner, :@pending_handoffs)
+  end
+
+  it 'allows a caller-runs upload to be killed without blocking close or deleting its recoverable file' do
+    plugin = output
+    write(plugin, 1)
+    fd = writer(plugin)
+    fd.active = false
+    capacity = saturate(plugin)
+    entered, resume = Queue.new, barrier
+    allow(client).to receive(:ingestFromFile) do |source, _props|
+      entered << [Thread.current, source.getFilePath.to_s]
+      resume.pop
+    end
+    cleaner = worker { plugin.send(:close_stale_files) }
+    expect(await(entered)).to eq([cleaner, fd.path])
+    finish(cleaner.kill) # Do not release the SDK call to make the shutdown pass.
+    capacity << true
+
+    expect(plugin.instance_variable_get(:@pending_handoffs)).to eq(0)
+    expect(File.binread(fd.path)).to eq("1\n")
+    finish(worker { plugin.close })
+    expect(client).to have_received(:close).once
   end
 
   it 'does not swallow a dynamic handoff error while the caller is already rescuing another error' do

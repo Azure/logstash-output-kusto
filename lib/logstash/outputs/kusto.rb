@@ -762,11 +762,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   private
   def receive_dynamic_encoded(events_and_encoded)
-    with_retired_files do |retired|
-      with_admitted_dynamic_batch do
-        prepared, preparation_error = prepare_dynamic_batch(events_and_encoded)
-        @io_mutex.synchronize { write_dynamic_batch(prepared, preparation_error, retired) }
-      end
+    with_admitted_dynamic_batch do |retired|
+      prepared, preparation_error = prepare_dynamic_batch(events_and_encoded)
+      @io_mutex.synchronize { write_dynamic_batch(prepared, preparation_error, retired) }
     end
   end
 
@@ -891,8 +889,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   private
   def drain_and_retire_dynamic_writers
-    retired = []
-    @io_mutex.synchronize do
+    with_queued_handoff(shutdown: true) do |retired|
       @batches_drained.wait(@io_mutex) until @active_batches.zero?
       @files.to_a.each do |path, fd|
         begin
@@ -901,13 +898,6 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
           @logger.error('Exception while flushing and closing files.', exception: e)
         end
       end
-    end
-  ensure
-    # Hand off detached files outside the mutex, but let a failed drain abort close before executor shutdown.
-    begin
-      submit_retired_files(retired)
-    rescue StandardError => e
-      @logger.error('Exception submitting closed files; retained for recovery.', exception: e)
     end
   end
 
@@ -1091,16 +1081,15 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @logger.error('Interval cleanup failed; files retained for recovery.', exception: e)
   end
 
-  # Thread#kill is not an Exception. Mask Object for bookkeeping only, not for formatting or file I/O.
   private
   def with_admitted_dynamic_batch
-    Thread.handle_interrupt(Object => :never) do
+    with_retired_files do |retired|
       @io_mutex.synchronize do
         raise IOError, 'Kusto output is closing' if @closing
         @active_batches += 1
       end
       begin
-        Thread.handle_interrupt(Object => :immediate) { yield }
+        Thread.handle_interrupt(Object => :immediate) { yield retired }
       ensure
         @io_mutex.synchronize do
           @active_batches -= 1
@@ -1111,27 +1100,32 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   end
 
   private
-  def with_queued_handoff
-    with_retired_files { |retired| @io_mutex.synchronize { yield retired } }
+  def with_queued_handoff(shutdown: false)
+    with_retired_files(shutdown: shutdown) do |retired|
+      Thread.handle_interrupt(Object => :immediate) { @io_mutex.synchronize { yield retired } }
+    end
   end
 
-  # Detached files already count toward pending handoffs when an admitted batch finishes.
-  # Submission may run synchronously, so it must happen outside the writer mutex.
+  # Mask Thread#kill as well as exceptions across ownership transitions. Callers unmask
+  # their waits and I/O; submission runs outside the writer mutex and can run inline.
   private
-  def with_retired_files
+  def with_retired_files(shutdown: false)
     retired = []
-    primary_error = nil
-    begin
-      yield retired
-    rescue Exception => e # Preserve interrupts and foreground failures through handoff.
-      primary_error = e
-      raise
-    ensure
+    completed = false
+    Thread.handle_interrupt(Object => :never) do
       begin
-        submit_retired_files(retired)
-      rescue StandardError => e
-        raise if primary_error.nil?
-        @logger.error('Upload handoff also failed; files retained for recovery.', exception: e)
+        result = yield retired
+        completed = true
+        result
+      ensure
+        begin
+          submit_retired_files(retired)
+        rescue StandardError => e
+          raise if completed && !shutdown
+          message = shutdown ? 'Exception submitting closed files; retained for recovery.' :
+                               'Upload handoff also failed; files retained for recovery.'
+          @logger.error(message, exception: e)
+        end
       end
     end
   end
@@ -1142,12 +1136,14 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     failures = []
     begin
-      retired.each do |path|
-        begin
-          kusto_send_file(path)
-        rescue StandardError => e
-          @logger.error('Failed to submit retired file; retained for recovery.', path: path, exception: e)
-          failures << e
+      Thread.handle_interrupt(Object => :immediate) do
+        retired.each do |path|
+          begin
+            kusto_send_file(path)
+          rescue StandardError => e
+            @logger.error('Failed to submit retired file; retained for recovery.', path: path, exception: e)
+            failures << e
+          end
         end
       end
     ensure
@@ -1163,10 +1159,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   # Close and detach under the writer lock before another event can reuse the key.
   private
   def retire_file_locked(path, fd, retired)
-    fd.close
-    @files.delete(path)
-    retired << fd.path
-    @pending_handoffs += 1
+    Thread.handle_interrupt(Object => :never) do
+      Thread.handle_interrupt(Object => :immediate) { fd.close }
+      @files.delete(path)
+      retired << fd.path
+      @pending_handoffs += 1
+    end
   end
 
   # Caller holds @io_mutex. Upload handoff is deferred until the lock is released.
