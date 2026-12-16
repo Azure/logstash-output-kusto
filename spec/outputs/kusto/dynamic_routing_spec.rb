@@ -81,6 +81,29 @@ describe LogStash::Outputs::Kusto, 'dynamic routing safety' do
     end
   end
 
+  it 'encodes validated literals once and still strictly classifies every generated path' do
+    literals = ['Db', 'Ord.ers', 'Mün']
+    allow(described_class).to receive(:encode_routing_segment).and_call_original
+    plugin = output('database' => literals[0], 'table' => literals[1], 'json_mapping' => '', 'mapping' => literals[2])
+    inputs = [event, event]
+    inputs.each { |ev| allow(ev).to receive(:sprintf).and_call_original }
+    allow(described_class).to receive(:classify_routing_target).and_wrap_original do |classifier, path|
+      expect(plugin.instance_variable_get(:@io_mutex).owned?).to be(false)
+      classifier.call(path)
+    end
+
+    plugin.multi_receive(inputs)
+
+    logical_path = writers(plugin).keys.fetch(0)
+    expect(logical_path).to end_with('.kusto~%44b~%4Frd%2Eers~%4D%C3%BCn')
+    expect(described_class).to have_received(:classify_routing_target).with(logical_path).twice
+    literals.each do |literal|
+      expect(described_class).to have_received(:encode_routing_segment).with(literal).once
+      inputs.each { |ev| expect(ev).not_to have_received(:sprintf).with(literal) }
+    end
+    expect(File.readlines(writers(plugin).fetch(logical_path).path).size).to eq(2)
+  end
+
   context 'startup filename budget' do
     %w[database table json_mapping].each do |name|
       it "rejects an oversized encoded #{name} literal before starting workers" do
@@ -667,12 +690,20 @@ describe LogStash::Outputs::Kusto, 'dynamic routing safety' do
     plugin.multi_receive_encoded([[event, "first\n"]])
     expect(writers(plugin).length).to eq(1)
     writer = writers(plugin).values.first
-    writer.close
-    File.delete(writer.path)
-    plugin.multi_receive_encoded([[event, "second\n"]])
+    existing, other = event, event('db', 'other')
+    other_path = plugin.send(:generate_filepath, other)
+    allow(other).to receive(:sprintf).and_call_original
+    allow(other).to receive(:sprintf).with('%{[kusto_table]}').and_wrap_original do |format, template|
+      # The earlier event's route is prepared, but its physical generation is now gone.
+      writer.close
+      File.delete(writer.path)
+      format.call(template)
+    end
+    plugin.multi_receive_encoded([[existing, "not written\n"], [other, "other\n"]])
 
-    expect(dlq).to have_received(:write).with(anything, /create_if_deleted is false/).once
+    expect(dlq).to have_received(:write).with(existing, /create_if_deleted is false/).once
     expect(File.exist?(plugin.failure_path)).to be(false)
+    expect(File.binread(writers(plugin).fetch(other_path).path)).to eq("other\n")
   end
 
   it 'keeps the cap global across concurrent pipeline workers using real file writers' do

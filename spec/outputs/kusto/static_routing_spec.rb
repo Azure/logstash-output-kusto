@@ -381,18 +381,34 @@ describe LogStash::Outputs::Kusto, 'static queued preparation' do
     end
   end
 
-  it 'does not use the static branch for dynamic destinations' do
+  it 'finishes a different dynamic write while a worker is formatting, without bypassing the cap' do
     plugin = output('table' => '%{[host]}', 'dynamic_routing_max_open_files' => 1, 'dynamic_event_routing' => true)
     dlq = spy('DLQ')
     plugin.instance_variable_set(:@dlq_writer, dlq)
-    ev = event(1, 'one')
-    allow(ev).to receive(:sprintf).and_wrap_original do |method, *args|
-      expect(plugin.instance_variable_get(:@io_mutex).owned?).to be(true)
+    slow = event(1, 'one')
+    entered, release = Queue.new, Queue.new
+    allow(slow).to receive(:sprintf).and_call_original
+    allow(slow).to receive(:sprintf).with('%{[host]}').and_wrap_original do |method, *args|
+      entered << true
+      release.pop
       method.call(*args)
     end
-    plugin.multi_receive([ev, event(2, 'two')])
+    workers = []
+    begin
+      workers << Thread.new { plugin.multi_receive([slow]) }
+      Timeout.timeout(5) { entered.pop }
+      workers << Thread.new { plugin.multi_receive([event(2, 'two')]) }
+      expect(workers.last.join(5)).to equal(workers.last)
+      workers.last.value
+      writer = plugin.instance_variable_get(:@files).values.fetch(0)
+      expect(ids(writer.path)).to eq([2])
+      expect(described_class.decode_routing_target(writer.path)).to eq(database: 'db', table: 'two', mapping: 'map')
+    ensure
+      release << true
+      join_workers(workers)
+    end
     expect(plugin.instance_variable_get(:@files).size).to eq(1)
-    expect(dlq).to have_received(:write).with(anything, /open temporary file limit/).once
+    expect(dlq).to have_received(:write).with(slow, /open temporary file limit/).once
   end
 
   it 'retains literal destination matching and ignores directories during static recovery' do

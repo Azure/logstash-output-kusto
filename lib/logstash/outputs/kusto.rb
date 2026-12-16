@@ -366,6 +366,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     if @dynamic_routing
       @handoffs_drained = ConditionVariable.new
       @pending_handoffs = 0
+      @batches_drained = ConditionVariable.new
+      @active_batches = 0
       @close_mutex = Mutex.new
       @closing = false
       @closed = false
@@ -382,13 +384,15 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       # The temp file name carries the routing target so the ingestor knows where
       # to send each file. In static mode the (constant) database/table are simply
       # appended as before. In dynamic mode `@path` holds only the user path
-      # (resolved per event for time-based rotation); the routing marker is built
-      # and percent-encoded per event in generate_filepath, so the routing values
-      # are kept verbatim (they are not run through File.expand_path).
+      # (resolved per event for time-based rotation). Keep destination templates
+      # verbatim for recovery identity and pre-encode validated literals once.
       if @dynamic_routing
         @routing_database = database
         @routing_table = table
         @routing_mapping = final_mapping
+        @encoded_database_literal = encoded_routing_literal(database)
+        @encoded_table_literal = encoded_routing_literal(table)
+        @encoded_mapping_literal = encoded_routing_literal(final_mapping)
         @path = File.expand_path(path)
         # Recovery matches this stable configuration identity in the filename.
         @routing_owner_tag = "#{ROUTING_OWNER_MARKER}#{routing_owner_id(final_mapping)}"
@@ -661,9 +665,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   # Lower bound only: do not guess the length of templates or the resolved path.
   # Full per-event validation still includes every encoded value and the basename.
   def validate_dynamic_filename_budget
-    literal_bytes = [@routing_database, @routing_table, @routing_mapping].sum do |value|
-      value_dynamic?(value) ? 0 : self.class.encode_routing_segment(value).bytesize
-    end
+    literal_bytes = [@encoded_database_literal, @encoded_table_literal, @encoded_mapping_literal].compact.sum(&:bytesize)
     minimum_bytes = @routing_owner_tag.bytesize + ROUTING_MARKER.bytesize + 2 +
                     ROUTING_GENERATION_BYTES + literal_bytes
     return if minimum_bytes <= ROUTING_ENCODED_BASENAME_MAX_BYTES
@@ -760,66 +762,61 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   private
   def receive_dynamic_encoded(events_and_encoded)
-    encoded_by_path = Hash.new { |h, k| h[k] = [] }
-    # Tally unroutable events by short, stable category so the per-batch warning
-    # can show a breakdown (e.g. "2 missing or invalid table, 1 filename over
-    # filesystem limit") instead of only a total. Populated via event_path.
-    unroutable_reasons = Hash.new(0)
-
-    # Shared workers must plan routes, reserve cap slots and open/write files
-    # under one lock so concurrent batches cannot exceed the global writer cap.
-    with_queued_handoff do |retired|
-      raise IOError, 'Kusto output is closing' if @closing
-      # Optional hard cap on concurrently-open temp files. Free capacity first by
-      # running any due stale-file cleanup, then snapshot the files that will
-      # remain open, so a new route is only rejected when the cap is genuinely
-      # full — not merely full of files that this cleanup would have closed.
-      # planned_open stays nil while the cap is disabled (the default), which
-      # skips all cap accounting below and preserves existing behaviour.
-      planned_open = nil
-      if @open_files_max > 0
-        close_stale_files_locked(retired) if @stale_cleanup_type == 'events'
-        planned_open = {}
-        @files.each_key { |open_path| planned_open[open_path] = true }
+    with_retired_files do |retired|
+      with_admitted_dynamic_batch do
+        prepared, preparation_error = prepare_dynamic_batch(events_and_encoded)
+        @io_mutex.synchronize { write_dynamic_batch(prepared, preparation_error, retired) }
       end
-
-      events_and_encoded.each do |event, encoded|
-        file_output_path = event_path(event, unroutable_reasons)
-        # A nil path means the event was handled out-of-band (sent to the dead
-        # letter queue, or dropped when the DLQ is disabled); it is not written to
-        # any temp file.
-        next if file_output_path.nil?
-
-        # Enforce the cap while the event object is still available, so an event
-        # for a route we cannot open goes to the dead letter queue rather than
-        # failing later in open() with EMFILE (where only the encoded bytes
-        # remain and the original event can no longer be dead-lettered).
-        if planned_open && !planned_open.key?(file_output_path)
-          if planned_open.size >= @open_files_max
-            handle_unroutable_event(event, "open temporary file limit (#{@open_files_max}) reached; routing to a new database/table/mapping target would exceed it (raise dynamic_routing_max_open_files, reduce routing cardinality, or shorten stale_cleanup_interval)")
-            unroutable_reasons['open file limit reached'] += 1
-            next
-          end
-          planned_open[file_output_path] = true
-        end
-
-        encoded_by_path[file_output_path] << encoded
-      end
-
-      log_unroutable_summary(unroutable_reasons)
-
-      encoded_by_path.each do |path, chunks|
-        fd = open(path)
-        chunks.each { |chunk| fd.write(chunk) }
-        fd.flush unless @flusher && @flusher.alive?
-      end
-
-      # Close any files that went stale in previous batches, then warn on the
-      # files still open afterwards, so the high-cardinality signal reflects the
-      # genuinely-carried set rather than files about to be closed this batch.
-      close_stale_files_locked(retired) if @stale_cleanup_type == 'events'
-      warn_if_too_many_open_files
     end
+  end
+
+  private
+  def prepare_dynamic_batch(events_and_encoded)
+    prepared = []
+    events_and_encoded.each do |event, encoded|
+      path = generate_filepath(event)
+      prepared << [event, encoded, path, dynamic_path_rejection(path)]
+    end
+    [prepared, nil]
+  rescue StandardError => e
+    # Apply earlier rejections before raising this error, without writing a partial plan.
+    [prepared, e]
+  end
+
+  # Caller holds the writer lock. Capacity and deletion decisions use current state, in event order.
+  private
+  def write_dynamic_batch(prepared, preparation_error, retired)
+    encoded_by_path = Hash.new { |h, k| h[k] = [] }
+    unroutable_reasons = Hash.new(0)
+    if @open_files_max > 0
+      close_stale_files_locked(retired) if @stale_cleanup_type == 'events'
+      planned_open = {}
+      @files.each_key { |path| planned_open[path] = true }
+    end
+
+    prepared.each do |event, encoded, path, rejection|
+      next unless dynamic_event_path(event, unroutable_reasons, path, rejection)
+
+      if planned_open && !planned_open.key?(path)
+        if planned_open.size >= @open_files_max
+          handle_unroutable_event(event, "open temporary file limit (#{@open_files_max}) reached; routing to a new database/table/mapping target would exceed it (raise dynamic_routing_max_open_files, reduce routing cardinality, or shorten stale_cleanup_interval)")
+          unroutable_reasons['open file limit reached'] += 1
+          next
+        end
+        planned_open[path] = true
+      end
+      encoded_by_path[path] << encoded
+    end
+    raise preparation_error if preparation_error
+
+    log_unroutable_summary(unroutable_reasons)
+    encoded_by_path.each do |path, chunks|
+      fd = open(path)
+      chunks.each { |chunk| fd.write(chunk) }
+      fd.flush unless @flusher && @flusher.alive?
+    end
+    close_stale_files_locked(retired) if @stale_cleanup_type == 'events'
+    warn_if_too_many_open_files
   end
 
   # Emits a single aggregated warning per batch summarising how many events could
@@ -880,6 +877,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       if ingestion_mode == 'queued'
         begin
           with_queued_handoff do |retired|
+            @batches_drained.wait(@io_mutex) until @active_batches.zero?
             @files.to_a.each do |path, fd|
               begin
                 retire_file_locked(path, fd, retired)
@@ -934,20 +932,26 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   end
 
   private
-  def dynamic_event_path(event, reasons)
-    file_output_path = generate_filepath(event)
-    if path_with_field_ref? && !inside_file_root?(file_output_path)
-      return record_unroutable(event, 'tried to write outside the files root', 'outside files root', reasons)
-    elsif (unroutable = unroutable_reason(file_output_path))
-      reason, category = unroutable
+  def dynamic_path_rejection(path)
+    if path_with_field_ref? && !inside_file_root?(path)
+      return ['tried to write outside the files root', 'outside files root']
+    end
+
+    unroutable_reason(path)
+  end
+
+  private
+  def dynamic_event_path(event, reasons, path, rejection)
+    if rejection
+      reason, category = rejection
       return record_unroutable(event, reason, category, reasons)
-    elsif !@create_if_deleted && cached?(file_output_path) && deleted?(file_output_path)
+    elsif !@create_if_deleted && cached?(path) && deleted?(path)
       # Dynamic fallback files cannot carry a routing target; use DLQ / drop.
       return record_unroutable(event, 'temporary file was deleted and create_if_deleted is false', 'temp file deleted', reasons)
     end
-    @logger.debug('Writing event to tmp file.', filename: file_output_path)
+    @logger.debug('Writing event to tmp file.', filename: path)
 
-    file_output_path
+    path
   end
 
   # Apply the unroutable-event policy, tally its category, and return no spool path.
@@ -1078,14 +1082,38 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @logger.error('Interval cleanup failed; files retained for recovery.', exception: e)
   end
 
-  # The batch owns its detached paths; no second queue or uploader thread is added.
-  # Submission may run synchronously, so it must happen outside the writer mutex.
+  # Protect admission and release as a pair; formatting and file operations remain interruptible.
+  private
+  def with_admitted_dynamic_batch
+    Thread.handle_interrupt(Exception => :never) do
+      @io_mutex.synchronize do
+        raise IOError, 'Kusto output is closing' if @closing
+        @active_batches += 1
+      end
+      begin
+        Thread.handle_interrupt(Exception => :immediate) { yield }
+      ensure
+        @io_mutex.synchronize do
+          @active_batches -= 1
+          @batches_drained.broadcast if @closing && @active_batches.zero?
+        end
+      end
+    end
+  end
+
   private
   def with_queued_handoff
+    with_retired_files { |retired| @io_mutex.synchronize { yield retired } }
+  end
+
+  # Detached files already count toward pending handoffs when an admitted batch finishes.
+  # Submission may run synchronously, so it must happen outside the writer mutex.
+  private
+  def with_retired_files
     retired = []
     primary_error = nil
     begin
-      @io_mutex.synchronize { yield retired }
+      yield retired
     rescue Exception => e # Preserve interrupts and foreground failures through handoff.
       primary_error = e
       raise

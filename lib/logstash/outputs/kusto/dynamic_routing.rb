@@ -14,33 +14,35 @@ class LogStash::Outputs::Kusto
     private
 
     def event_path(event, reasons = nil)
-      dynamic_event_path(event, reasons)
+      path = generate_filepath(event)
+      dynamic_event_path(event, reasons, path, dynamic_path_rejection(path))
     end
 
     def inside_file_root?(log_path)
       inside_dynamic_file_root?(log_path)
     end
 
+    def encoded_routing_literal(value)
+      self.class.encode_routing_segment(value).freeze unless value_dynamic?(value)
+    end
+
     def generate_filepath(event)
-      # Resolve the user path (for time-based rotation) and each routing target
-      # separately, then percent-encode each target so the file name is safe and
-      # the marker decodes unambiguously. Normalize an absent optional mapping
-      # BEFORE grouping, cap accounting and filename-budget validation. Other
-      # unresolved/invalid values survive for classify_routing_target to reject.
       prefix = event.sprintf(@path)
-      database = self.class.encode_routing_segment(event.sprintf(@routing_database))
-      table = self.class.encode_routing_segment(event.sprintf(@routing_table))
-      resolved_mapping = @routing_mapping.nil? ? '' : event.sprintf(@routing_mapping)
+      database = @encoded_database_literal || self.class.encode_routing_segment(event.sprintf(@routing_database))
+      table = @encoded_table_literal || self.class.encode_routing_segment(event.sprintf(@routing_table))
+      mapping = @encoded_mapping_literal || encode_event_mapping(event)
+      "#{prefix}#{@routing_owner_tag}#{ROUTING_MARKER}#{database}~#{table}~#{mapping}"
+    end
+
+    def encode_event_mapping(event)
+      resolved_mapping = event.sprintf(@routing_mapping)
       # A present value can equal its template; only a missing/null field is absent.
       if resolved_mapping == @routing_mapping &&
          self.class.unresolved_optional_mapping?(@routing_mapping) &&
          event.get(@routing_mapping[2...-1]).nil?
         resolved_mapping = ''
       end
-      mapping = self.class.encode_routing_segment(resolved_mapping)
-      # @routing_owner_tag (before the marker) stamps the file as ours for recovery;
-      # the marker and its encoded segments stay contiguous so decoding is unchanged.
-      "#{prefix}#{@routing_owner_tag}#{ROUTING_MARKER}#{database}~#{table}~#{mapping}"
+      self.class.encode_routing_segment(resolved_mapping)
     end
 
     def deleted?(path)

@@ -294,12 +294,14 @@ Notes and caveats:
   after a failure, buffered writes can be lost on abrupt termination, and an
   outage can delay shutdown. Files retained with `delete_temp_files => false`
   remain eligible for recovery; use that setting only for debugging.
-- **Dynamic retirement and backpressure.** Writer state and file closure are
-  synchronized; closed generations are detached under the writer mutex, but
+- **Dynamic retirement and backpressure.** Workers format and validate routes
+  independently. Open-file limits, deletion checks and writes are still decided
+  under one writer mutex. Closed generations are detached under that mutex, but
   upload submission and caller-runs execution happen outside it. A blocked dynamic
   interval upload therefore does not hold the writer mutex and block unrelated
-  active writers or periodic flushing. Dynamic shutdown waits for pending handoffs
-  before stopping the executor. The existing bounded upload queue and retry policy
+  active writers or periodic flushing. Shutdown stops accepting new batches, waits
+  for admitted batches before closing the remaining writers, and drains pending
+  handoffs before stopping the executor. The existing bounded upload queue and retry policy
   remain: submitting workers and shutdown can still wait indefinitely during an
   outage. No additional unbounded queue is introduced. Failed handoffs leave files
   on disk for recovery; foreground failures propagate, while interval and shutdown

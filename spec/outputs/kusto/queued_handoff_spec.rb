@@ -223,6 +223,86 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     expect(plugin).to have_received(:kusto_send_file).with(original_path).once
   end
 
+  it 'replays earlier rejections in order and hands off retirements when a later formatter fails' do
+    plugin = output('stale_cleanup_type' => 'events', 'stale_cleanup_interval' => 60,
+                    'dynamic_routing_max_open_files' => 1)
+    write(plugin, 0)
+    original = writer(plugin)
+    original.active = false
+    plugin.instance_variable_set(:@last_stale_cleanup_cycle, Time.now - 120)
+    accepted, capped, invalid, broken, tail = %w[one two bad! three four].each_with_index.map { |r, i| event(i + 1, r) }
+    dlq = double('DLQ')
+    plugin.instance_variable_set(:@dlq_writer, dlq)
+    expect(dlq).to receive(:write).with(capped, /open temporary file limit/).ordered
+    expect(dlq).to receive(:write).with(invalid, /table field/).ordered
+    failure = IOError.new('format failed')
+    failure.set_backtrace(['formatter-origin'])
+    allow(broken).to receive(:sprintf) { raise failure }
+    expect(tail).not_to receive(:sprintf)
+
+    expect do
+      plugin.multi_receive_encoded([accepted, capped, invalid, broken, tail].map { |ev| [ev, "unwritten\n"] })
+    end.to raise_error { |e| expect(e).to equal(failure); expect(e.backtrace).to eq(['formatter-origin']) }
+
+    expect(plugin.instance_variable_get(:@files)).to be_empty
+    plugin.close
+    expect(received.size).to eq(1)
+    expect(received.pop).to eq([original.path, "0\n"])
+  end
+
+  it 'propagates an earlier DLQ failure instead of a later formatting failure' do
+    plugin = output
+    invalid, broken = event(1, 'bad!'), event(2)
+    dlq = double('DLQ')
+    plugin.instance_variable_set(:@dlq_writer, dlq)
+    expect(dlq).to receive(:write).with(invalid, /table field/).and_raise(IOError, 'DLQ unavailable')
+    allow(broken).to receive(:sprintf).and_raise(ArgumentError, 'formatter failed')
+
+    expect { plugin.multi_receive_encoded([[invalid, 'bad'], [broken, 'later']]) }.to raise_error(IOError, 'DLQ unavailable')
+    expect(plugin.instance_variable_get(:@files)).to be_empty
+  end
+
+  [nil, IOError, Interrupt].each do |failure_class|
+    it "drains an admitted formatter before close (#{failure_class || 'successful write'})" do
+      plugin = output
+      entered, release, closing = Queue.new, barrier, Queue.new
+      cleaner = instance_double(described_class::Interval)
+      allow(cleaner).to receive(:stop) { closing << true }
+      plugin.instance_variable_set(:@cleaner, cleaner)
+      ev = event(1)
+      failure = failure_class.new('preparation interrupted') if failure_class
+      allow(ev).to receive(:sprintf).and_call_original
+      allow(ev).to receive(:sprintf).with('%{[route]}').and_wrap_original do |method, *args|
+        entered << true
+        release.pop
+        raise failure if failure_class == IOError
+        method.call(*args)
+      end
+      receiver = worker do
+        begin
+          plugin.multi_receive_encoded([[ev, "admitted\n"]])
+          :written
+        rescue IOError, Interrupt => e
+          e
+        end
+      end
+      await(entered)
+      closer = worker { plugin.close }
+      await(closing)
+      late = event(2)
+      expect(late).not_to receive(:sprintf)
+      expect { plugin.multi_receive_encoded([[late, 'late']]) }.to raise_error(IOError, 'Kusto output is closing')
+      expect(client).not_to have_received(:close)
+
+      failure_class == Interrupt ? receiver.raise(failure) : release << true
+      expect(finish(receiver)).to equal(failure || :written)
+      finish(closer)
+      expect(received.size).to eq(failure ? 0 : 1)
+      expect(received.pop.last).to eq("admitted\n") unless failure
+      expect(client).to have_received(:close).once
+    end
+  end
+
   it 'waits for detached dynamic caller-runs work before shutting down the executor' do
     plugin = output('stale_cleanup_type' => 'events')
     write(plugin, 1)
