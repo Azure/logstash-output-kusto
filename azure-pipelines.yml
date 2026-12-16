@@ -22,6 +22,9 @@ jobs:
     displayName: Kusto E2E tests
     timeoutInMinutes: 45
     condition: and(succeeded(), ne(variables['System.PullRequest.IsFork'], 'True'))
+    variables:
+      # Provides ENGINE_URL and INGEST_URL; authorize this pipeline to use the group.
+      - group: logstash-output-kusto-e2e
     steps:
       - checkout: self
         clean: true
