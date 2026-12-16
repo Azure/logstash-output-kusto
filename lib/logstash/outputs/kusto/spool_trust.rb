@@ -18,8 +18,10 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     # Resolves path the way the operating system does (".." after a symlink goes to the link target's
     # parent) and requires every symbolic link on the way to be owned by root or the Logstash user.
-    def symlink_problem(path)
-      return nil unless enforced?
+    # Returns [canonical_path, problem]; the canonical path is the one this traversal reached, so callers
+    # do not resolve the configured path a second time.
+    def resolve(path)
+      return [File.realpath(path), nil] unless enforced?
 
       pending = path.split(File::SEPARATOR).reject(&:empty?)
       current = File::SEPARATOR
@@ -40,16 +42,16 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
           next
         end
 
-        return "#{candidate} is a symbolic link owned by uid #{stat.uid}" unless trusted_owner?(stat)
-        return "#{path} has too many levels of symbolic links" if (links += 1) > MAX_SYMLINKS
+        return [nil, "#{candidate} is a symbolic link owned by uid #{stat.uid}"] unless trusted_owner?(stat)
+        return [nil, "#{path} has too many levels of symbolic links"] if (links += 1) > MAX_SYMLINKS
 
         target = File.readlink(candidate)
         current = File::SEPARATOR if target.start_with?(File::SEPARATOR)
         pending = target.split(File::SEPARATOR).reject(&:empty?) + pending
       end
-      nil
+      [current, nil]
     rescue SystemCallError => e
-      "#{path} cannot be inspected: #{e.message}"
+      [nil, "#{path} cannot be inspected: #{e.message}"]
     end
 
     # Verifies a canonical path (from File.realpath) and all of its ancestors.

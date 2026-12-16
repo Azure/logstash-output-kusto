@@ -179,8 +179,13 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
                      File.dirname(path)
                    end
       @queued_dir_mode = queued_directory_mode
+      @queued_file_mode = queued_file_mode
       @queued_spool_root = queued_spool_root
       use_canonical_spool_root(verified_queued_spool_root)
+      if Gem.win_platform?
+        @logger.warn('Queued spool ownership and permission checks are not performed on Windows. ' \
+                     'Restrict the spool directory ACLs to the Logstash user and administrators.', path: @queued_spool_root)
+      end
       @failure_path = File.join(@file_root, @filename_failure)
     else
       validate_streaming_config
@@ -548,13 +553,27 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       FileUtils.mkdir_p(dir, mode: @queued_dir_mode)
     end
 
-    fd = File.new(path, QUEUED_WRITER_OPEN_FLAGS, @file_mode == -1 ? 0o666 : @file_mode)
+    fd = begin
+           File.new(path, QUEUED_WRITER_OPEN_FLAGS, @queued_file_mode)
+         rescue Errno::EACCES
+           owner = begin
+                     File.lstat(path).uid
+                   rescue SystemCallError
+                     nil
+                   end
+           raise if owner.nil? || owner == Process.euid
+
+           raise UnsafeQueuedOutputFileError, "file is owned by uid #{owner}, not by the Logstash user"
+         end
     begin
       stat = fd.stat
       raise UnsafeQueuedOutputFileError, 'not a regular file' unless stat.file?
       raise UnsafeQueuedOutputFileError, 'file has multiple hard links' unless stat.nlink == 1
-      unless Gem.win_platform? || stat.uid == Process.euid
-        raise UnsafeQueuedOutputFileError, "file is owned by uid #{stat.uid}, not by the Logstash user"
+      unless Gem.win_platform?
+        unless stat.uid == Process.euid
+          raise UnsafeQueuedOutputFileError, "file is owned by uid #{stat.uid}, not by the Logstash user"
+        end
+        raise UnsafeQueuedOutputFileError, 'file is writable by group or other users' if (stat.mode & 0o022).positive?
       end
     rescue StandardError
       fd.close
@@ -586,6 +605,18 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @ingestor.upload_async(file_path, delete_temp_files)
   end
 
+  # Files created for queued ingestion must not be writable by group or other users.
+  private
+  def queued_file_mode
+    return 0o644 if @file_mode == -1
+
+    mode = @file_mode.to_i
+    if (mode & 0o022).positive?
+      @logger.warn('Ignoring group and world write bits in file_mode for queued ingestion.', file_mode: format('%o', mode))
+    end
+    mode & ~0o022
+  end
+
   # Directories created for queued files must not be writable by group or other users.
   private
   def queued_directory_mode
@@ -609,13 +640,15 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   # Queued files are uploaded and deleted by name, so the spool root and its ancestors must not be
   # writable by other users. The root is created first so a directory pre-created by someone else is
-  # caught, then its canonical path is verified; symbolic links in the configured path must be trusted too.
+  # caught. The path is resolved once, checking each symbolic link on the way, and the resulting canonical
+  # path and all of its ancestors are then verified.
   private
   def verified_queued_spool_root
+    canonical_root = nil
     problem = begin
                 FileUtils.mkdir_p(@queued_spool_root, mode: @queued_dir_mode)
-                canonical_root = File.realpath(@queued_spool_root)
-                SpoolTrust.symlink_problem(@queued_spool_root) || SpoolTrust.chain_problem(canonical_root)
+                canonical_root, problem = SpoolTrust.resolve(@queued_spool_root)
+                problem || SpoolTrust.chain_problem(canonical_root)
               rescue SystemCallError => e
                 "#{@queued_spool_root} cannot be created or resolved: #{e.message}"
               end
@@ -637,17 +670,14 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @file_root = canonical_root
   end
 
-  # Existing subdirectories below the root are only reused if they pass the same trust rules.
+  # Existing subdirectories below the root are only reused if they pass the same trust rules. Paths are
+  # checked on every use, including cached ones, because a deleted file is recreated through its path.
   private
   def trusted_queued_path(path)
-    return path if cached?(path)
-
     problem = SpoolTrust.below_root_problem(@queued_spool_root, File.dirname(path), allow_missing: true)
-    return path if problem.nil?
+    raise UnsafeQueuedOutputFileError, "untrusted spool subdirectory: #{problem}" unless problem.nil?
 
-    @logger.error('Not writing to an untrusted spool subdirectory, writing the events to the failure file instead.',
-                  problem: problem, path: path, filename: @failure_path)
-    @failure_path
+    path
   end
 
   private

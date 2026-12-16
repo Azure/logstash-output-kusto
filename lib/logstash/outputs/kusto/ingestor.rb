@@ -248,6 +248,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     # The spool root was verified as trusted at startup; the directories below it are checked on every
     # use. A no-follow, non-blocking open keeps symlinks and named pipes from redirecting or hanging the upload.
+    # Files must be owned by the Logstash user and not writable by group or other users, as for the writer.
+    # ELOOP/EMLINK come from NOFOLLOW on a symlink, ENXIO from a named pipe and EISDIR from a directory.
     private
     def verify_queued_file(path)
       verify_queued_directories(path)
@@ -255,9 +257,24 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
         stat = file.stat
         raise UnsafeQueuedFileError, 'not a regular file' unless stat.file?
         raise UnsafeQueuedFileError, 'file has multiple hard links' unless stat.nlink == 1
+        unless Gem.win_platform?
+          raise UnsafeQueuedFileError, "file is owned by uid #{stat.uid}, not by the Logstash user" unless stat.uid == Process.euid
+          raise UnsafeQueuedFileError, 'file is writable by group or other users' if (stat.mode & 0o022).positive?
+        end
 
         stat.size
       end
+    rescue Errno::ELOOP, Errno::EMLINK, Errno::ENXIO, Errno::EISDIR => e
+      raise UnsafeQueuedFileError, "#{e.class}: #{e.message}"
+    rescue Errno::EACCES
+      owner = begin
+                File.lstat(path).uid
+              rescue SystemCallError
+                nil
+              end
+      raise if owner.nil? || owner == Process.euid
+
+      raise UnsafeQueuedFileError, "file is owned by uid #{owner}, not by the Logstash user"
     end
 
     private

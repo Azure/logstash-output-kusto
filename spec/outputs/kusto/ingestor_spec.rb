@@ -590,6 +590,51 @@ describe LogStash::Outputs::Kusto::Ingestor do
         expect_refused
       end
 
+      it 'refuses a group-writable file' do
+        File.write(queued_path, "{\"id\":1}\n")
+        File.chmod(0o664, queued_path)
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+        expect(File.exist?(queued_path)).to be(true)
+      end
+
+      it 'refuses a file owned by another user' do
+        File.write(queued_path, "{\"id\":1}\n")
+        foreign = double('stat', file?: true, nlink: 1, uid: Process.euid + 1, mode: 0o100644, size: 9)
+        allow_any_instance_of(File).to receive(:stat).and_return(foreign)
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+        expect(File.exist?(queued_path)).to be(true)
+      end
+
+      [Errno::EMLINK, Errno::ENXIO].each do |error|
+        it "refuses a file whose no-follow open fails with #{error.name} without retrying" do
+          File.write(queued_path, "{\"id\":1}\n")
+          allow(File).to receive(:open).and_call_original
+          allow(File).to receive(:open).with(queued_path, anything).and_raise(error)
+
+          upload_through_worker(queued_path)
+
+          expect_refused
+        end
+      end
+
+      it 'refuses a foreign-owned file that cannot be opened without retrying' do
+        File.write(queued_path, "{\"id\":1}\n")
+        allow(File).to receive(:open).and_call_original
+        allow(File).to receive(:open).with(queued_path, anything).and_raise(Errno::EACCES)
+        allow(File).to receive(:lstat).and_call_original
+        allow(File).to receive(:lstat).with(queued_path).and_return(double('stat', uid: Process.euid + 1))
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+      end
+
       it 'ingests a file in a private subdirectory' do
         Dir.mkdir(File.join(@root, '2024'), 0o700)
         path = File.join(@root, '2024', 'events.mydatabase.mytable')

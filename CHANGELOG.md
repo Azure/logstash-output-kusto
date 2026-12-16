@@ -3,10 +3,11 @@
 # Unreleased
 
 - Queued ingestion now requires a trusted spool directory: the static part of `path` and all of its parents must be owned by the Logstash user or root and not writable by group or other users (root-owned sticky directories such as `/tmp` are allowed as parents). Otherwise the output now fails to start with a configuration error naming the offending directory and how to fix it.
-- Queued ingestion verifies the canonical (`realpath`) spool root, uses only that root for queued files, rejects symbolic links in its path that are not owned by root or the Logstash user, and applies the same rules to every subdirectory below it: untrusted subdirectories are not written to (events go to the `filename_failure` file), uploaded from or recovered.
-- Queued ingestion creates directories with `0750` by default and drops group and world write bits from `dir_mode`.
-- Queued output files are opened for appending without following symlinks or blocking, and must be regular, singly linked files owned by the Logstash user; otherwise events go to the `filename_failure` file (or are dropped with an error if that file is also unsafe). Writing to a named pipe at the output path is no longer supported.
-- Queued uploads and recovery only send regular, singly linked files inside the configured path; symlinks and named pipes are skipped without blocking.
+- Queued ingestion resolves the spool root once, checking every symbolic link on the way, verifies the resulting canonical path, uses only that root for queued files, rejects symbolic links in its path that are not owned by root or the Logstash user, and applies the same rules to every subdirectory below it: untrusted subdirectories are not written to (events go to the `filename_failure` file, or are dropped with an error if that file is also in an untrusted subdirectory), uploaded from or recovered. Subdirectories are re-checked whenever an output file is opened, including cached files.
+- Queued ingestion creates directories with `0750` and files with `0644` (minus the umask) by default and drops group and world write bits from `dir_mode` and `file_mode`.
+- Queued output files are opened for appending without following symlinks or blocking, and must be regular, singly linked files owned by the Logstash user and not writable by group or other users; otherwise events go to the `filename_failure` file (or are dropped with an error if that file is also unsafe). Writing to a named pipe at the output path is no longer supported.
+- Queued uploads and recovery only send regular, singly linked files inside the configured path that are owned by the Logstash user and not writable by group or other users; symlinks, named pipes and other unsafe files are skipped without blocking or retrying. Pre-existing group-writable files are not uploaded until fixed with `chmod go-w`.
+- On Windows, queued spool ownership and permission checks are not performed; a warning is logged at startup and the spool directory ACLs must be restricted by the operator.
 
 # 2.2.0
 
