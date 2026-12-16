@@ -19,10 +19,15 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     # Resolves path the way the operating system does (".." after a symlink goes to the link target's
     # parent) and requires every symbolic link on the way to be owned by root or the Logstash user.
     # Each directory is verified before its entries are used, so no other user can replace a link
-    # between lstat and readlink (root-owned sticky directories such as /tmp are allowed). Returns [canonical_path, problem]; the canonical path is the one this traversal reached, so callers
-    # do not resolve the configured path a second time.
-    def resolve(path)
-      return [File.realpath(path), nil] unless enforced?
+    # between lstat and readlink (root-owned sticky directories such as /tmp are allowed). With
+    # create_mode, missing directories are created one at a time inside the verified parent and must
+    # then be real directories owned by the Logstash user. Returns [canonical_path, problem]; the
+    # canonical path is the one this traversal reached, so callers do not resolve the path again.
+    def resolve(path, create_mode: nil)
+      unless enforced?
+        FileUtils.mkdir_p(path, mode: create_mode) unless create_mode.nil?
+        return [File.realpath(path), nil]
+      end
 
       pending = path.split(File::SEPARATOR).reject(&:empty?)
       current = File::SEPARATOR
@@ -43,7 +48,13 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
         return [nil, problem] if problem
 
         candidate = File.join(current, component)
-        stat = File.lstat(candidate)
+        stat = begin
+                 File.lstat(candidate)
+               rescue Errno::ENOENT
+                 raise if create_mode.nil?
+
+                 create_directory(candidate, create_mode)
+               end
         unless stat.symlink?
           current = candidate
           next
@@ -59,6 +70,18 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       [current, nil]
     rescue SystemCallError => e
       [nil, "#{path} cannot be inspected: #{e.message}"]
+    end
+
+    def create_directory(directory, mode)
+      begin
+        Dir.mkdir(directory, mode)
+      rescue Errno::EEXIST
+        nil
+      end
+      stat = File.lstat(directory)
+      return stat if stat.symlink? || (stat.directory? && stat.uid == Process.euid)
+
+      raise Errno::EEXIST, "#{directory} is not a directory owned by the Logstash user"
     end
 
     # Verifies a canonical path (from File.realpath) and all of its ancestors.

@@ -551,8 +551,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       if @create_if_deleted
         @logger.debug('Required file does not exist, creating it.', path: path)
         @files.delete(path)
-      else
-        return @files[path] if cached?(path)
+      elsif cached?(path)
+        # Existing behaviour: with create_if_deleted disabled, events go to the open, deleted file and
+        # are not ingested.
+        @logger.warn('Writing events to a deleted file because create_if_deleted is false; they will not be ingested.',
+                     path: path)
+        return @files[path]
       end
     end
 
@@ -657,15 +661,14 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   end
 
   # Queued files are uploaded and deleted by name, so the spool root and its ancestors must not be
-  # writable by other users. The root is created first so a directory pre-created by someone else is
-  # caught. The path is resolved once, checking each symbolic link on the way, and the resulting canonical
-  # path and all of its ancestors are then verified.
+  # writable by other users. The path is resolved once, checking each symbolic link and its directory on
+  # the way and creating missing directories only inside verified parents; the resulting canonical path
+  # and all of its ancestors are then verified, so a directory pre-created by someone else is caught.
   private
   def verified_queued_spool_root
     canonical_root = nil
     problem = begin
-                FileUtils.mkdir_p(@queued_spool_root, mode: @queued_dir_mode)
-                canonical_root, problem = SpoolTrust.resolve(@queued_spool_root)
+                canonical_root, problem = SpoolTrust.resolve(@queued_spool_root, create_mode: @queued_dir_mode)
                 problem || SpoolTrust.chain_problem(canonical_root)
               rescue SystemCallError => e
                 "#{@queued_spool_root} cannot be created or resolved: #{e.message}"

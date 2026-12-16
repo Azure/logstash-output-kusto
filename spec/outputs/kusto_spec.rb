@@ -694,6 +694,40 @@ describe LogStash::Outputs::Kusto do
         end
       end
 
+      it 'does not create directories through an untrusted path when registration fails' do
+        Dir.mktmpdir('kusto-queued-create') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            shared = File.join(directory, 'shared')
+            Dir.mkdir(shared)
+            File.chmod(0o777, shared)
+            File.symlink(File.realpath(outside), File.join(shared, 'link'))
+            kusto = described_class.new(options.merge('path' => "#{shared}/link/new/spool/%{+YYYY}"))
+
+            expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /is writable by group or other users/)
+            expect(Dir.children(outside)).to be_empty
+          end
+        end
+      end
+
+      it 'warns when events go to a deleted, still-open file because create_if_deleted is false' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false,
+                                                    'create_if_deleted' => false))
+          kusto.register
+          logger = kusto.instance_variable_get(:@logger)
+          allow(logger).to receive(:warn)
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          File.delete(File.join(directory, '_filepath_failures'))
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":2}\n"]])
+          kusto.close
+
+          expect(logger).to have_received(:warn).with(/deleted file because create_if_deleted is false/, anything).once
+        end
+      end
+
       it 'uses the canonical root reached by the verified traversal' do
         Dir.mktmpdir('kusto-queued-canonical') do |directory|
           directory = File.realpath(directory)
