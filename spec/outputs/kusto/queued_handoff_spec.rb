@@ -100,6 +100,14 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     thread.value
   end
 
+  # A regressed implementation can strand a count after this fixture's only receiver has died.
+  # Reset it only on failure, after the assertions, so teardown can close files and the real executor.
+  def clear_orphaned_test_batch(plugin, receiver)
+    if receiver && !receiver.alive? && plugin.instance_variable_get(:@active_batches).positive?
+      plugin.instance_variable_set(:@active_batches, 0)
+    end
+  end
+
   def saturate(plugin)
     pool = plugin.instance_variable_get(:@ingestor).instance_variable_get(:@workers_pool)
     started, release = Queue.new, barrier
@@ -303,6 +311,138 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     end
   end
 
+  it 'propagates a close timeout during the batch drain and submits the admitted write once on retry' do
+    plugin = output
+    pool = plugin.instance_variable_get(:@ingestor).instance_variable_get(:@workers_pool)
+    formatting, waiting, release = Queue.new, Queue.new, barrier
+    ev = event(1)
+    allow(ev).to receive(:sprintf).and_call_original
+    allow(ev).to receive(:sprintf).with('%{[route]}').and_wrap_original do |format, template|
+      formatting << true
+      release.pop
+      format.call(template)
+    end
+    drained = plugin.instance_variable_get(:@batches_drained)
+    allow(drained).to receive(:wait).and_wrap_original do |wait, mutex|
+      waiting << true
+      wait.call(mutex)
+    end
+
+    receiver = worker { plugin.multi_receive_encoded([[ev, "admitted\n"]]) }
+    await(formatting)
+    closer = worker do
+      begin
+        plugin.close
+      rescue Timeout::Error => e
+        e
+      end
+    end
+    await(waiting)
+    deadline = Timeout::Error.new('shutdown deadline')
+    # Acquiring this mutex proves the real condition wait has released it.
+    plugin.instance_variable_get(:@io_mutex).synchronize { closer.raise(deadline) }
+    expect(finish(closer)).to equal(deadline)
+    expect(pool.running?).to be(true)
+    expect(client).not_to have_received(:close)
+    expect { write(plugin, 2) }.to raise_error(IOError, 'Kusto output is closing')
+
+    release << true
+    finish(receiver)
+    fd = writer(plugin)
+    2.times { plugin.close }
+    expect(fd.closed?).to be(true)
+    expect(received.size).to eq(1)
+    expect(received.pop).to eq([fd.path, "admitted\n"])
+    expect(client).to have_received(:close).once
+  end
+
+  it 'balances admission when killed just after the count is incremented' do
+    plugin = output
+    admitted, resume = Queue.new, barrier
+    mutex = plugin.instance_variable_get(:@io_mutex)
+    allow(mutex).to receive(:synchronize).and_wrap_original do |lock, &section|
+      lock.call(&section).tap do
+        if Thread.current[:check_admission]
+          Thread.current[:check_admission] = false
+          admitted << true
+          resume.pop
+        end
+      end
+    end
+    receiver = worker do
+      Thread.current[:check_admission] = true
+      write(plugin, 7)
+    end
+    await(admitted)
+    expect(plugin.instance_variable_get(:@active_batches)).to eq(1)
+    receiver.kill
+    resume << true
+    finish(receiver)
+    expect(plugin.instance_variable_get(:@active_batches)).to eq(0)
+    plugin.close
+    expect(received).to be_empty
+    expect(client).to have_received(:close).once
+  ensure
+    clear_orphaned_test_batch(plugin, receiver)
+  end
+
+  it 'releases the batch when a worker is killed while reacquiring the writer mutex after a write' do
+    plugin = output
+    mutex = plugin.instance_variable_get(:@io_mutex)
+    files = plugin.instance_variable_get(:@files)
+    written, resume, reacquiring = Queue.new, barrier, Queue.new
+    allow(mutex).to receive(:synchronize).and_wrap_original do |lock, &section|
+      if Thread.current[:check_release] && !files.empty?
+        Thread.current[:check_release] = false
+        written << true
+        resume.pop
+        reacquiring << true
+      end
+      lock.call(&section)
+    end
+    receiver = worker do
+      Thread.current[:check_release] = true
+      write(plugin, 7)
+    end
+    await(written)
+    fd = writer(plugin)
+    mutex.synchronize do
+      resume << true
+      await(reacquiring)
+      receiver.kill
+      receiver.join(0.1) # Keep the genuine release mutex contended during cancellation.
+    end
+    finish(receiver)
+    expect(plugin.instance_variable_get(:@active_batches)).to eq(0)
+    plugin.close
+    expect(received.size).to eq(1)
+    expect(received.pop).to eq([fd.path, "7\n"])
+    expect(client).to have_received(:close).once
+  ensure
+    clear_orphaned_test_batch(plugin, receiver)
+  end
+
+  %i[format write].each do |stage|
+    it "keeps dynamic #{stage} interruptible by Thread#kill" do
+      plugin = output
+      write(plugin, 0)
+      fd, ev = writer(plugin), event(1)
+      target, operation = stage == :format ? [ev, :sprintf] : [fd, :write]
+      entered, release = Queue.new, barrier
+      allow(target).to receive(operation).and_wrap_original do |method, *args|
+        entered << true
+        release.pop
+        method.call(*args)
+      end
+      receiver = worker { plugin.multi_receive_encoded([[ev, "unwritten\n"]]) }
+      await(entered)
+      finish(receiver.kill) # Must exit without unblocking the formatter or file write.
+      plugin.close
+      expect(received.size).to eq(1)
+      expect(received.pop).to eq([fd.path, "0\n"])
+    end
+  end
+
   it 'waits for detached dynamic caller-runs work before shutting down the executor' do
     plugin = output('stale_cleanup_type' => 'events')
     write(plugin, 1)
@@ -340,6 +480,27 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
 
     expect(received.size).to eq(1)
     expect(File.binread(received.pop.first)).to eq("1\n")
+    expect(client).to have_received(:close).once
+  end
+
+  it 'logs a failed shutdown submission, retaining its closed file without stopping the remaining handoffs' do
+    plugin = output
+    write(plugin, 1, 'one')
+    write(plugin, 2, 'two')
+    first, second = writer(plugin, 'one'), writer(plugin, 'two')
+    failure = Concurrent::RejectedExecutionError.new('rejected')
+    allow(plugin).to receive(:kusto_send_file).and_call_original
+    allow(plugin).to receive(:kusto_send_file).with(first.path).and_raise(failure)
+
+    2.times { plugin.close }
+
+    expect(logger).to have_received(:error).with(
+      'Exception submitting closed files; retained for recovery.', exception: failure
+    )
+    expect(first.closed?).to be(true)
+    expect(File.binread(first.path)).to eq("1\n")
+    expect(received.size).to eq(1)
+    expect(received.pop).to eq([second.path, "2\n"])
     expect(client).to have_received(:close).once
   end
 

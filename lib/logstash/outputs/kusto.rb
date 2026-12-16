@@ -875,20 +875,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       @flusher.stop unless @flusher.nil?
       @cleaner.stop unless @cleaner.nil?
       if ingestion_mode == 'queued'
-        begin
-          with_queued_handoff do |retired|
-            @batches_drained.wait(@io_mutex) until @active_batches.zero?
-            @files.to_a.each do |path, fd|
-              begin
-                retire_file_locked(path, fd, retired)
-              rescue StandardError => e
-                @logger.error('Exception while flushing and closing files.', exception: e)
-              end
-            end
-          end
-        rescue StandardError => e
-          @logger.error('Exception submitting closed files; retained for recovery.', exception: e)
-        end
+        drain_and_retire_dynamic_writers
         # A receiver may already have detached files and be executing caller-runs.
         @io_mutex.synchronize { @handoffs_drained.wait(@io_mutex) while @pending_handoffs > 0 }
       end
@@ -899,6 +886,28 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       ensure
         release_streaming_spool_lock
       end
+    end
+  end
+
+  private
+  def drain_and_retire_dynamic_writers
+    retired = []
+    @io_mutex.synchronize do
+      @batches_drained.wait(@io_mutex) until @active_batches.zero?
+      @files.to_a.each do |path, fd|
+        begin
+          retire_file_locked(path, fd, retired)
+        rescue StandardError => e
+          @logger.error('Exception while flushing and closing files.', exception: e)
+        end
+      end
+    end
+  ensure
+    # Hand off detached files outside the mutex, but let a failed drain abort close before executor shutdown.
+    begin
+      submit_retired_files(retired)
+    rescue StandardError => e
+      @logger.error('Exception submitting closed files; retained for recovery.', exception: e)
     end
   end
 
@@ -1082,16 +1091,16 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     @logger.error('Interval cleanup failed; files retained for recovery.', exception: e)
   end
 
-  # Protect admission and release as a pair; formatting and file operations remain interruptible.
+  # Thread#kill is not an Exception. Mask Object for bookkeeping only, not for formatting or file I/O.
   private
   def with_admitted_dynamic_batch
-    Thread.handle_interrupt(Exception => :never) do
+    Thread.handle_interrupt(Object => :never) do
       @io_mutex.synchronize do
         raise IOError, 'Kusto output is closing' if @closing
         @active_batches += 1
       end
       begin
-        Thread.handle_interrupt(Exception => :immediate) { yield }
+        Thread.handle_interrupt(Object => :immediate) { yield }
       ensure
         @io_mutex.synchronize do
           @active_batches -= 1
