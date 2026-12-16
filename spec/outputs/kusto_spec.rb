@@ -559,7 +559,7 @@ describe LogStash::Outputs::Kusto do
           path = File.join(directory, 'events.mydatabase.mytable')
           kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
           kusto.register
-          foreign = double('stat', uid: Process.euid + 1)
+          foreign = double('stat', file?: true, nlink: 1, uid: Process.euid + 1, mode: 0o100644)
           allow(File).to receive(:new).and_call_original
           allow(File).to receive(:new).with(path, any_args).and_raise(Errno::EACCES)
           allow(File).to receive(:lstat).and_call_original
@@ -608,6 +608,50 @@ describe LogStash::Outputs::Kusto do
           kusto.close
 
           expect(Dir.children(shared)).to be_empty
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":2}\n")
+        end
+      end
+
+      it 'refuses a trusted symlink inside a directory that other users can write to' do
+        Dir.mktmpdir('kusto-queued-link-parent') do |directory|
+          directory = File.realpath(directory)
+          target = File.join(directory, 'target')
+          Dir.mkdir(target, 0o700)
+          shared = File.join(directory, 'shared')
+          Dir.mkdir(shared)
+          File.chmod(0o777, shared)
+          File.symlink(target, File.join(shared, 'link'))
+          kusto = described_class.new(options.merge('path' => "#{shared}/link/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(
+            LogStash::ConfigurationError, /not trusted: #{Regexp.escape(shared)} is writable by group or other users/
+          )
+        end
+      end
+
+      it 'refuses a spool root that resolves to the filesystem root' do
+        Dir.mktmpdir('kusto-queued-root') do |directory|
+          directory = File.realpath(directory)
+          File.symlink('/', File.join(directory, 'link'))
+          kusto = described_class.new(options.merge('path' => "#{directory}/link/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(LogStash::ConfigurationError, %r{not trusted: / is the filesystem root})
+        end
+      end
+
+      it 'writes events to the failure file when a cached output file becomes group-writable' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          path = File.join(directory, 'events.mydatabase.mytable')
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+          kusto.register
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          File.chmod(0o666, path)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":2}\n"]])
+          kusto.close
+
+          expect(File.read(path)).to eq("{\"id\":1}\n")
           expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":2}\n")
         end
       end

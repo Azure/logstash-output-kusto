@@ -18,7 +18,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     # Resolves path the way the operating system does (".." after a symlink goes to the link target's
     # parent) and requires every symbolic link on the way to be owned by root or the Logstash user.
-    # Returns [canonical_path, problem]; the canonical path is the one this traversal reached, so callers
+    # Each directory is verified before its entries are used, so no other user can replace a link
+    # between lstat and readlink (root-owned sticky directories such as /tmp are allowed). Returns [canonical_path, problem]; the canonical path is the one this traversal reached, so callers
     # do not resolve the configured path a second time.
     def resolve(path)
       return [File.realpath(path), nil] unless enforced?
@@ -34,6 +35,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
           current = File.dirname(current)
           next
         end
+
+        current_stat = File.lstat(current)
+        return [nil, "#{current} is a symbolic link"] if current_stat.symlink?
+
+        problem = directory_problem(current, current_stat, true)
+        return [nil, problem] if problem
 
         candidate = File.join(current, component)
         stat = File.lstat(candidate)
@@ -108,6 +115,17 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       return nil if ancestor && stat.uid.zero? && (stat.mode & 0o1000).positive?
       return "#{directory} is owned by uid #{stat.uid}, not by the Logstash user or root" unless trusted_owner?(stat)
       return "#{directory} is writable by group or other users" if (stat.mode & 0o022).positive?
+
+      nil
+    end
+
+    # Problems that make a queued file unsafe to append to or ingest, from an fstat or lstat result.
+    def file_problem(stat)
+      return 'not a regular file' unless stat.file?
+      return 'file has multiple hard links' unless stat.nlink == 1
+      return nil unless enforced?
+      return "file is owned by uid #{stat.uid}, not by the Logstash user" unless stat.uid == Process.euid
+      return 'file is writable by group or other users' if (stat.mode & 0o022).positive?
 
       nil
     end

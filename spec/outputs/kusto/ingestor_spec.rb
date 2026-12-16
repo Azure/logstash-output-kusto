@@ -623,12 +623,22 @@ describe LogStash::Outputs::Kusto::Ingestor do
         end
       end
 
+      it 'refuses an unreadable group-writable file without retrying' do
+        File.write(queued_path, "{\"id\":1}\n")
+        File.chmod(0o220, queued_path)
+
+        upload_through_worker(queued_path)
+
+        expect_refused
+        expect(File.exist?(queued_path)).to be(true)
+      end
+
       it 'refuses a foreign-owned file that cannot be opened without retrying' do
         File.write(queued_path, "{\"id\":1}\n")
         allow(File).to receive(:open).and_call_original
         allow(File).to receive(:open).with(queued_path, anything).and_raise(Errno::EACCES)
         allow(File).to receive(:lstat).and_call_original
-        allow(File).to receive(:lstat).with(queued_path).and_return(double('stat', uid: Process.euid + 1))
+        allow(File).to receive(:lstat).with(queued_path).and_return(double('stat', file?: true, nlink: 1, uid: Process.euid + 1, mode: 0o100644))
 
         upload_through_worker(queued_path)
 

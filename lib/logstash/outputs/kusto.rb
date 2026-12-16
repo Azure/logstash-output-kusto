@@ -534,7 +534,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   private
   def open(path)
-    return @files[path] if !deleted?(path) && cached?(path)
+    return verified_cached_writer(path) if !deleted?(path) && cached?(path)
 
     if deleted?(path)
       if @create_if_deleted
@@ -556,30 +556,37 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     fd = begin
            File.new(path, QUEUED_WRITER_OPEN_FLAGS, @queued_file_mode)
          rescue Errno::EACCES
-           owner = begin
-                     File.lstat(path).uid
-                   rescue SystemCallError
-                     nil
-                   end
-           raise if owner.nil? || owner == Process.euid
+           # Permission denied on a file that is known to be unsafe goes to the failure file; otherwise propagate.
+           problem = begin
+                       SpoolTrust.file_problem(File.lstat(path))
+                     rescue SystemCallError
+                       nil
+                     end
+           raise if problem.nil?
 
-           raise UnsafeQueuedOutputFileError, "file is owned by uid #{owner}, not by the Logstash user"
+           raise UnsafeQueuedOutputFileError, problem
          end
     begin
-      stat = fd.stat
-      raise UnsafeQueuedOutputFileError, 'not a regular file' unless stat.file?
-      raise UnsafeQueuedOutputFileError, 'file has multiple hard links' unless stat.nlink == 1
-      unless Gem.win_platform?
-        unless stat.uid == Process.euid
-          raise UnsafeQueuedOutputFileError, "file is owned by uid #{stat.uid}, not by the Logstash user"
-        end
-        raise UnsafeQueuedOutputFileError, 'file is writable by group or other users' if (stat.mode & 0o022).positive?
-      end
+      problem = SpoolTrust.file_problem(fd.stat)
+      raise UnsafeQueuedOutputFileError, problem unless problem.nil?
     rescue StandardError
       fd.close
       raise
     end
     @files[path] = IOWriter.new(fd)
+  end
+
+  # A cached descriptor is checked again before appending; if it has become unsafe it is closed and
+  # left on disk, and the events go to the failure file.
+  private
+  def verified_cached_writer(path)
+    writer = @files[path]
+    problem = SpoolTrust.file_problem(writer.stat)
+    return writer if problem.nil?
+
+    @files.delete(path)
+    writer.close
+    raise UnsafeQueuedOutputFileError, problem
   end
 
   # Opens a queued output file, routing events to the failure file if the target is unsafe.
@@ -652,13 +659,16 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
               rescue SystemCallError => e
                 "#{@queued_spool_root} cannot be created or resolved: #{e.message}"
               end
+    if problem.nil? && File.dirname(canonical_root) == canonical_root
+      problem = "#{canonical_root} is the filesystem root"
+    end
     return canonical_root if problem.nil?
 
     raise LogStash::ConfigurationError,
           "The queued ingestion spool directory is not trusted: #{problem}. " \
           'The spool directory and every parent directory must be owned by the Logstash user or root and ' \
           'must not be writable by group or other users (root-owned sticky parents such as /tmp are allowed), ' \
-          'and symbolic links in the path must be owned by the Logstash user or root. ' \
+          'and symbolic links in the path and the directories containing them must follow the same rules. ' \
           "Fix the ownership or permissions (for example chmod go-w) or choose a private path (path => #{path})."
   end
 

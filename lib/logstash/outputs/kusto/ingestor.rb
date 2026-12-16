@@ -255,26 +255,23 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       verify_queued_directories(path)
       File.open(path, QUEUED_FILE_OPEN_FLAGS) do |file|
         stat = file.stat
-        raise UnsafeQueuedFileError, 'not a regular file' unless stat.file?
-        raise UnsafeQueuedFileError, 'file has multiple hard links' unless stat.nlink == 1
-        unless Gem.win_platform?
-          raise UnsafeQueuedFileError, "file is owned by uid #{stat.uid}, not by the Logstash user" unless stat.uid == Process.euid
-          raise UnsafeQueuedFileError, 'file is writable by group or other users' if (stat.mode & 0o022).positive?
-        end
+        problem = SpoolTrust.file_problem(stat)
+        raise UnsafeQueuedFileError, problem unless problem.nil?
 
         stat.size
       end
     rescue Errno::ELOOP, Errno::EMLINK, Errno::ENXIO, Errno::EISDIR => e
       raise UnsafeQueuedFileError, "#{e.class}: #{e.message}"
     rescue Errno::EACCES
-      owner = begin
-                File.lstat(path).uid
-              rescue SystemCallError
-                nil
-              end
-      raise if owner.nil? || owner == Process.euid
+      # Permission denied on a file that is known to be unsafe is refused instead of retried.
+      problem = begin
+                  SpoolTrust.file_problem(File.lstat(path))
+                rescue SystemCallError
+                  nil
+                end
+      raise if problem.nil?
 
-      raise UnsafeQueuedFileError, "file is owned by uid #{owner}, not by the Logstash user"
+      raise UnsafeQueuedFileError, problem
     end
 
     private
