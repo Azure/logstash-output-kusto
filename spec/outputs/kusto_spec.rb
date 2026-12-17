@@ -797,6 +797,27 @@ describe LogStash::Outputs::Kusto do
         end
       end
 
+      it 'refuses writes when the parent of an existing spool root becomes untrusted' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          parent = File.join(directory, 'parent')
+          Dir.mkdir(parent, 0o700)
+          root = File.join(parent, 'spool')
+          kusto = described_class.new(options.merge('path' => "#{root}/%{type}/events", 'recovery' => false))
+          kusto.register
+          logger = kusto.instance_variable_get(:@logger)
+          allow(logger).to receive(:error)
+          File.chmod(0o777, parent)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'a'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(Dir.children(root)).to be_empty
+          expect(logger).to have_received(:error)
+            .with('Dropping events because the failure file cannot be opened safely.', anything)
+        end
+      end
+
       it 'checks every backslash-separated component on Windows' do
         Dir.mktmpdir('kusto-queued-windows') do |directory|
           Dir.mktmpdir('kusto-queued-outside') do |outside|

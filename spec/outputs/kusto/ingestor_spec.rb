@@ -573,6 +573,28 @@ describe LogStash::Outputs::Kusto::Ingestor do
         expect(File.read(target)).to eq("secret\n")
       end
 
+      it 'refuses a file when the parent of the spool root becomes writable by others' do
+        parent = File.join(@root, 'parent')
+        Dir.mkdir(parent, 0o700)
+        root = File.join(parent, 'spool')
+        Dir.mkdir(root, 0o700)
+        path = File.join(root, 'events.mydatabase.mytable')
+        File.write(path, "{\"id\":1}\n")
+        File.chmod(0o777, parent)
+        ingestor = described_class.new(
+          ingest_url, app_id, app_key, app_tenant, managed_identity, cliauth, database, table, json_mapping,
+          true, proxy_host, proxy_port, proxy_protocol, logger, threadpool, 'queued', 2, 1, queued_client,
+          nil, nil, root
+        )
+
+        ingestor.upload_async(path, true)
+        threadpool.shutdown
+        expect(threadpool.wait_for_termination(10)).to be(true)
+
+        expect_refused
+        expect(File.exist?(path)).to be(true)
+      end
+
       it 'refuses a named pipe without blocking' do
         File.mkfifo(queued_path)
 

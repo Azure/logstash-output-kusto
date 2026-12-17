@@ -105,7 +105,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       "#{canonical_path} cannot be inspected: #{e.message}"
     end
 
-    # Verifies every directory from a canonical, already trusted root (included) down to directory.
+    # Verifies the root's ancestors (registration rules) and every directory from the root (included)
+    # down to directory.
     # Symlinks and sticky shared directories are not allowed. With create_mode, missing directories,
     # including a removed root, are created one at a time inside the verified parent. Path and symlink
     # checks also apply on Windows, where only the ownership and mode checks are skipped.
@@ -117,6 +118,11 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       components = directory[root.length..-1].split(File::SEPARATOR).reject(&:empty?)
       return "#{directory} is not a canonical path" if components.any? { |c| c == '.' || c == '..' }
 
+      # The ancestors are rechecked on every call, with the registration rules, so a parent that becomes
+      # writable by another user after startup stops writes, uploads and deletes. No-op on Windows.
+      problem = chain_problem(File.dirname(root), ancestor: true)
+      return problem if problem
+
       current = root
       [nil, *components].each do |component|
         current = File.join(current, component) unless component.nil?
@@ -125,11 +131,6 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
                rescue Errno::ENOENT
                  raise if create_mode.nil?
 
-                 # A removed root is recreated only if its ancestors still pass the registration checks.
-                 if component.nil?
-                   problem = chain_problem(File.dirname(root), ancestor: true)
-                   return problem if problem
-                 end
                  create_directory(current, create_mode)
                end
         return "#{current} is a symbolic link" if stat.symlink?
