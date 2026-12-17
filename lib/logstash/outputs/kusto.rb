@@ -561,12 +561,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     end
 
     @logger.info('Opening file', path: path)
-
-    dir = File.dirname(path)
-    if !Dir.exist?(dir)
-      @logger.info('Creating directory', directory: dir)
-      FileUtils.mkdir_p(dir, mode: @queued_dir_mode)
-    end
+    raise UnsafeQueuedOutputFileError, 'file is a symbolic link' if SpoolTrust.windows_symlink?(path)
 
     fd = begin
            File.new(path, QUEUED_WRITER_OPEN_FLAGS, @queued_file_mode)
@@ -698,7 +693,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   # checked on every use, including cached ones, because a deleted file is recreated through its path.
   private
   def trusted_queued_path(path)
-    problem = SpoolTrust.below_root_problem(@queued_spool_root, File.dirname(path), allow_missing: true)
+    problem = SpoolTrust.below_root_problem(@queued_spool_root, File.dirname(path), create_mode: @queued_dir_mode)
     raise UnsafeQueuedOutputFileError, "untrusted spool subdirectory: #{problem}" unless problem.nil?
 
     path

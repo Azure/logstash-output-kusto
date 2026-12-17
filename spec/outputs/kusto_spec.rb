@@ -490,7 +490,7 @@ describe LogStash::Outputs::Kusto do
           kusto = described_class.new(options.merge('path' => "#{spool}/%{+YYYY}"))
 
           kusto.register
-          kusto.send(:open, File.join(spool, '2024', 'events.mydatabase.mytable'))
+          kusto.send(:queued_writer, File.join(spool, '2024', 'events.mydatabase.mytable'))
           kusto.send(:kusto_send_file, File.join(spool, '2024', 'events.mydatabase.mytable'))
 
           expect(File.stat(File.join(spool, '2024')).mode & 0o777).to eq(0o750)
@@ -725,6 +725,53 @@ describe LogStash::Outputs::Kusto do
           kusto.close
 
           expect(logger).to have_received(:warn).with(/deleted file because create_if_deleted is false/, anything).once
+        end
+      end
+
+      it 'does not follow a symlink planted at a removed spool root' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            root = File.join(directory, 'spool')
+            kusto = described_class.new(options.merge('path' => "#{root}/%{type}/events", 'recovery' => false))
+            kusto.register
+            logger = kusto.instance_variable_get(:@logger)
+            allow(logger).to receive(:error)
+            Dir.rmdir(root)
+            File.symlink(outside, root)
+            # The root is missing when first checked and the symlink appears before it is used.
+            lookups = 0
+            allow(File).to receive(:lstat).and_call_original
+            allow(File).to receive(:lstat).with(root).and_wrap_original do |original, *args|
+              (lookups += 1) == 1 ? raise(Errno::ENOENT) : original.call(*args)
+            end
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'a'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(logger).to have_received(:error)
+              .with('Dropping events because the failure file cannot be opened safely.', anything)
+          end
+        end
+      end
+
+      it 'keeps symlink checks below the spool root on Windows' do
+        Dir.mktmpdir('kusto-queued-windows') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            File.symlink(outside, File.join(directory, 'linked'))
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}/events", 'recovery' => false,
+                                                      'allow_unverified_spool' => true))
+            kusto.register
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'linked'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+          end
         end
       end
 

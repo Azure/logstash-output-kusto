@@ -648,6 +648,18 @@ describe LogStash::Outputs::Kusto::Ingestor do
         expect(File.exist?(queued_path)).to be(true)
       end
 
+      it 'warns once without retrying when a submitted file cannot be deleted' do
+        File.write(queued_path, "{\"id\":1}\n")
+        allow(File).to receive(:delete).and_call_original
+        allow(File).to receive(:delete).with(queued_path).and_raise(Errno::EPERM)
+
+        upload_through_worker(queued_path)
+
+        expect(queued_client).to have_received(:ingestFromFile).once
+        expect(logger).to have_received(:warn).with(/submitted for ingestion but could not be deleted/, anything)
+        expect(File.exist?(queued_path)).to be(true)
+      end
+
       it 'refuses a foreign-owned file that cannot be opened without retrying' do
         File.write(queued_path, "{\"id\":1}\n")
         allow(File).to receive(:open).and_call_original

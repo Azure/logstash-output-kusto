@@ -79,7 +79,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
         nil
       end
       stat = File.lstat(directory)
-      return stat if stat.symlink? || (stat.directory? && stat.uid == Process.euid)
+      return stat if stat.symlink? || (stat.directory? && (!enforced? || stat.uid == Process.euid))
 
       raise Errno::EEXIST, "#{directory} is not a directory owned by the Logstash user"
     end
@@ -104,11 +104,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       "#{canonical_path} cannot be inspected: #{e.message}"
     end
 
-    # Verifies every directory from a canonical, already trusted root down to directory.
-    # Symlinks and sticky shared directories are not allowed below the root.
-    def below_root_problem(root, directory, allow_missing: false)
+    # Verifies every directory from a canonical, already trusted root (included) down to directory.
+    # Symlinks and sticky shared directories are not allowed. With create_mode, missing directories,
+    # including a removed root, are created one at a time inside the verified parent. Path and symlink
+    # checks also apply on Windows, where only the ownership and mode checks are skipped.
+    def below_root_problem(root, directory, create_mode: nil)
       return "#{directory} is outside #{root}" unless directory == root || directory.start_with?("#{root}/")
-      return nil unless enforced?
 
       components = directory[root.length..-1].split(File::SEPARATOR).reject(&:empty?)
       return "#{directory} is not a canonical path" if components.any? { |c| c == '.' || c == '..' }
@@ -119,11 +120,13 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
         stat = begin
                  File.lstat(current)
                rescue Errno::ENOENT
-                 return nil if allow_missing
+                 raise if create_mode.nil?
 
-                 raise
+                 create_directory(current, create_mode)
                end
         return "#{current} is a symbolic link" if stat.symlink?
+        return "#{current} is not a directory" unless stat.directory?
+        next unless enforced?
 
         problem = directory_problem(current, stat, false)
         return problem if problem
@@ -151,6 +154,11 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       return 'file is writable by group or other users' if (stat.mode & 0o022).positive?
 
       nil
+    end
+
+    # Windows has no O_NOFOLLOW, so a symlink at the file itself is rejected before it is opened.
+    def windows_symlink?(path)
+      !enforced? && File.symlink?(path)
     end
 
     def trusted_owner?(stat)

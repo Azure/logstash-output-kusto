@@ -225,10 +225,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       else
         @logger.warn("File #{path} is an empty file and is not ingested.")
       end
-      if delete_on_success
-        verify_queued_directories(path)
-        File.delete(path)
-      end
+      delete_submitted_file(path) if delete_on_success
       @logger.debug("File #{path} sent to kusto.")
     rescue UnsafeQueuedFileError, Errno::ELOOP => e
       @logger.error('Refusing to ingest unsafe file.', exception: e.class, message: e.message, path: path)
@@ -256,6 +253,8 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     private
     def verify_queued_file(path)
       verify_queued_directories(path)
+      raise UnsafeQueuedFileError, 'file is a symbolic link' if SpoolTrust.windows_symlink?(path)
+
       File.open(path, QUEUED_FILE_OPEN_FLAGS) do |file|
         stat = file.stat
         problem = SpoolTrust.file_problem(stat)
@@ -275,6 +274,18 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       raise if problem.nil?
 
       raise UnsafeQueuedFileError, problem
+    end
+
+    # The file was already submitted, so cleanup failures must not be retried or reported as ingest failures.
+    private
+    def delete_submitted_file(path)
+      verify_queued_directories(path)
+      File.delete(path)
+    rescue Errno::ENOENT
+      nil
+    rescue UnsafeQueuedFileError, SystemCallError => e
+      @logger.warn('File was submitted for ingestion but could not be deleted. Remove it manually so it is not ' \
+                   'ingested again on recovery.', exception: e.class, message: e.message, path: path)
     end
 
     private
