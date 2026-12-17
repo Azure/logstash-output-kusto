@@ -3,6 +3,7 @@ require 'logstash/outputs/kusto'
 require 'logstash/codecs/plain'
 require 'logstash/event'
 require 'tmpdir'
+require 'fileutils'
 
 describe LogStash::Outputs::Kusto do
 
@@ -58,9 +59,11 @@ describe LogStash::Outputs::Kusto do
     end
 
     it 'allow to have dynamic part after the file root' do
-      kusto = described_class.new(options.merge({'path' => '/tmp/%{name}'}))
-      expect { kusto.register }.not_to raise_error
-      kusto.close
+      Dir.mktmpdir('kusto-dynamic-root') do |directory|
+        kusto = described_class.new(options.merge({'path' => "#{directory}/%{name}"}))
+        expect { kusto.register }.not_to raise_error
+        kusto.close
+      end
     end
 
     it 'requires path for queued ingestion' do
@@ -260,6 +263,600 @@ describe LogStash::Outputs::Kusto do
         ))
 
         expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /unsafe spool file/)
+      end
+    end
+
+    it 'skips symlinks when recovering queued files' do
+      skip 'Windows symlink creation requires elevated privileges' if Gem.win_platform?
+
+      Dir.mktmpdir('kusto-queued-recovery') do |directory|
+        directory = File.realpath(directory)
+        regular_file = File.join(directory, '2024.mydatabase.mytable')
+        File.write(regular_file, "{\"id\":1}\n")
+        outside_file = File.join(directory, 'outside.json')
+        File.write(outside_file, "{\"id\":\"forged\"}\n")
+        File.symlink(outside_file, File.join(directory, 'link.mydatabase.mytable'))
+        ingestor = instance_double(LogStash::Outputs::Kusto::Ingestor, upload_async: nil, stop: nil)
+        allow(LogStash::Outputs::Kusto::Ingestor).to receive(:new).and_return(ingestor)
+        kusto = described_class.new(options.merge('path' => "#{directory}/%{+YYYY}"))
+
+        kusto.register
+
+        expect(ingestor).to have_received(:upload_async).once
+        expect(ingestor).to have_received(:upload_async).with(regular_file, true)
+        kusto.close
+      end
+    end
+
+    context 'with a queued spool directory' do
+      before { skip 'POSIX ownership checks are skipped on Windows' if Gem.win_platform? }
+
+      let(:ingestor) { instance_double(LogStash::Outputs::Kusto::Ingestor, upload_async: nil, stop: nil) }
+
+      before { allow(LogStash::Outputs::Kusto::Ingestor).to receive(:new).and_return(ingestor) }
+
+      it 'skips untrusted subdirectories when recovering queued files' do
+        Dir.mktmpdir('kusto-queued-recovery') do |directory|
+          directory = File.realpath(directory)
+          trusted = File.join(directory, '2024.mydatabase.mytable')
+          File.write(trusted, "{\"id\":1}\n")
+          shared = File.join(directory, 'shared')
+          Dir.mkdir(shared)
+          File.chmod(0o777, shared)
+          File.write(File.join(shared, '2024.mydatabase.mytable'), "{\"id\":\"forged\"}\n")
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{+YYYY}"))
+
+          kusto.register
+
+          expect(ingestor).to have_received(:upload_async).once
+          expect(ingestor).to have_received(:upload_async).with(trusted, true)
+          kusto.close
+        end
+      end
+
+      it 'writes events for an untrusted existing subdirectory to the failure file' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          shared = File.join(directory, 'shared')
+          Dir.mkdir(shared)
+          File.chmod(0o777, shared)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}/%{+YYYY}", 'recovery' => false))
+          kusto.register
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'shared'), "{\"id\":1}\n"]])
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'private'), "{\"id\":2}\n"]])
+          kusto.close
+
+          expect(Dir.children(shared)).to be_empty
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+          expect(Dir.children(File.join(directory, 'private')).length).to eq(1)
+        end
+      end
+
+      it 'does not follow a pre-planted symlink at a queued output file' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            outside_file = File.join(outside, 'secret')
+            File.write(outside_file, "secret\n")
+            File.symlink(outside_file, File.join(directory, 'events.mydatabase.mytable'))
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+            kusto.register
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(File.read(outside_file)).to eq("secret\n")
+            expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+          end
+        end
+      end
+
+      it 'writes events to the failure file when a directory exists at the output path' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          Dir.mkdir(File.join(directory, 'events.mydatabase.mytable'), 0o700)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+          kusto.register
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+        end
+      end
+
+      it 'propagates other errors when opening a queued output file' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+          kusto.register
+          path = File.join(directory, 'events.mydatabase.mytable')
+          allow(File).to receive(:new).and_call_original
+          allow(File).to receive(:new).with(path, any_args).and_raise(Errno::ENOSPC)
+
+          expect do
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          end.to raise_error(Errno::ENOSPC)
+          expect(File.exist?(File.join(directory, '_filepath_failures'))).to be(false)
+          kusto.close
+        end
+      end
+
+      it 'drops events when the failure file is a symlink' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            outside_file = File.join(outside, 'secret')
+            File.write(outside_file, "secret\n")
+            File.symlink(outside_file, File.join(directory, 'events.mydatabase.mytable'))
+            File.symlink(outside_file, File.join(directory, '_filepath_failures'))
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+            kusto.register
+            logger = kusto.instance_variable_get(:@logger)
+            allow(logger).to receive(:error)
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(File.read(outside_file)).to eq("secret\n")
+            expect(logger).to have_received(:error)
+              .with('Dropping events because the failure file cannot be opened safely.', anything)
+          end
+        end
+      end
+
+      it 'uses the canonical spool root after verifying a trusted symlink' do
+        Dir.mktmpdir('kusto-queued-canonical') do |directory|
+          directory = File.realpath(directory)
+          target = File.join(directory, 'target')
+          Dir.mkdir(target, 0o700)
+          File.symlink(target, File.join(directory, 'link'))
+          kusto = described_class.new(options.merge('path' => "#{directory}/link/%{+YYYY}"))
+
+          kusto.register
+
+          expect(LogStash::Outputs::Kusto::Ingestor).to have_received(:new).with(*Array.new(21, anything), target)
+          expect(kusto.instance_variable_get(:@path)).to start_with("#{target}/")
+          kusto.close
+        end
+      end
+
+      it 'refuses a symlink owned by another user in a root-owned sticky parent' do
+        Dir.mktmpdir('kusto-queued-sticky') do |directory|
+          directory = File.realpath(directory)
+          File.chmod(0o1777, directory)
+          target = File.join(directory, 'target')
+          Dir.mkdir(target, 0o700)
+          link = File.join(directory, 'link')
+          File.symlink(target, link)
+          root_owned_sticky = double('stat', directory?: true, symlink?: false, uid: 0, mode: File.lstat(directory).mode)
+          foreign_link = double('stat', directory?: false, symlink?: true, uid: Process.euid + 1, mode: 0o120777)
+          allow(File).to receive(:lstat).and_call_original
+          allow(File).to receive(:lstat).with(directory).and_return(root_owned_sticky)
+          allow(File).to receive(:lstat).with(link).and_return(foreign_link)
+          kusto = described_class.new(options.merge('path' => "#{link}/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(
+            LogStash::ConfigurationError, /not trusted: #{Regexp.escape(link)} is a symbolic link owned by uid/
+          )
+        end
+      end
+
+      it 'validates the physical chain when a symlink target contains ..' do
+        Dir.mktmpdir('kusto-queued-dotdot') do |outer|
+          outer = File.realpath(outer)
+          directory = File.join(outer, 'd')
+          Dir.mkdir(directory, 0o700)
+          Dir.mkdir(File.join(outer, 'evil'), 0o700)
+          Dir.mkdir(File.join(directory, 'evil'))
+          File.chmod(0o777, File.join(directory, 'evil'))
+          FileUtils.mkdir_p(File.join(directory, 'deep', 'inner'), mode: 0o700)
+          File.symlink(File.join(directory, 'deep', 'inner'), File.join(directory, 'l1'))
+          # Physically l1/../.. is directory, so l2 points at directory/evil; lexically it would be outer/evil.
+          File.symlink('l1/../../evil', File.join(directory, 'l2'))
+          kusto = described_class.new(options.merge('path' => "#{directory}/l2/spool/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(
+            LogStash::ConfigurationError,
+            /not trusted: #{Regexp.escape(File.join(directory, 'evil'))} is writable by group or other users/
+          )
+        end
+      end
+
+      it 'refuses to start with a world-writable spool root' do
+        Dir.mktmpdir('kusto-queued-unsafe') do |directory|
+          directory = File.realpath(directory)
+          File.chmod(0o777, directory)
+          File.write(File.join(directory, '2024.mydatabase.mytable'), "{\"id\":1}\n")
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(
+            LogStash::ConfigurationError, /not trusted: #{Regexp.escape(directory)} is writable by group or other users/
+          )
+          expect(ingestor).not_to have_received(:upload_async)
+        end
+      end
+
+      it 'accepts a root-owned sticky ancestor and creates a private spool root' do
+        Dir.mktmpdir('kusto-queued-sticky') do |directory|
+          directory = File.realpath(directory)
+          File.chmod(0o1777, directory)
+          sticky = File.lstat(directory)
+          root_owned_sticky = double('stat', directory?: true, symlink?: false, uid: 0, mode: sticky.mode)
+          allow(File).to receive(:lstat).and_call_original
+          allow(File).to receive(:lstat).with(directory).and_return(root_owned_sticky)
+          spool = File.join(directory, 'spool')
+          kusto = described_class.new(options.merge('path' => "#{spool}/%{+YYYY}"))
+
+          kusto.register
+          kusto.send(:queued_writer, File.join(spool, '2024', 'events.mydatabase.mytable'))
+          kusto.send(:kusto_send_file, File.join(spool, '2024', 'events.mydatabase.mytable'))
+
+          expect(File.stat(File.join(spool, '2024')).mode & 0o777).to eq(0o750)
+          expect(ingestor).to have_received(:upload_async)
+          kusto.close
+        end
+      end
+
+      it 'refuses a sticky ancestor that is not owned by root' do
+        Dir.mktmpdir('kusto-queued-sticky') do |directory|
+          directory = File.realpath(directory)
+          File.chmod(0o1777, directory)
+          spool = File.join(directory, 'spool')
+          Dir.mkdir(spool, 0o700)
+          # Pin a non-root owner so the example also holds when the specs run as root.
+          owner = Process.euid.zero? ? 1 : Process.euid
+          non_root_sticky = double('stat', directory?: true, symlink?: false, uid: owner, mode: File.lstat(directory).mode)
+          allow(File).to receive(:lstat).and_call_original
+          allow(File).to receive(:lstat).with(directory).and_return(non_root_sticky)
+          kusto = described_class.new(options.merge('path' => "#{spool}/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(
+            LogStash::ConfigurationError, /not trusted: #{Regexp.escape(directory)} is (writable|owned by uid)/
+          )
+        end
+      end
+
+      it 'drops group and world write bits from file_mode for new queued files' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false,
+                                                    'file_mode' => 0o666))
+          kusto.register
+          previous_umask = File.umask(0)
+          begin
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          ensure
+            File.umask(previous_umask)
+          end
+          kusto.close
+
+          expect(File.stat(File.join(directory, 'events.mydatabase.mytable')).mode & 0o022).to eq(0)
+        end
+      end
+
+      it 'writes events to the failure file when an existing output file is group-writable' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          path = File.join(directory, 'events.mydatabase.mytable')
+          File.write(path, '')
+          File.chmod(0o664, path)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+          kusto.register
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(File.read(path)).to eq('')
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+        end
+      end
+
+      it 'writes events to the failure file when a foreign-owned output file cannot be opened' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          path = File.join(directory, 'events.mydatabase.mytable')
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+          kusto.register
+          foreign = double('stat', file?: true, nlink: 1, uid: Process.euid + 1, mode: 0o100644)
+          allow(File).to receive(:new).and_call_original
+          allow(File).to receive(:new).with(path, any_args).and_raise(Errno::EACCES)
+          allow(File).to receive(:lstat).and_call_original
+          allow(File).to receive(:lstat).with(path).and_return(foreign)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+        end
+      end
+
+      it 'drops events when the failure file is in an untrusted subdirectory' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            File.symlink(outside, File.join(directory, 'failures'))
+            File.symlink(File.join(outside, 'x'), File.join(directory, 'events.mydatabase.mytable'))
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false,
+                                                      'filename_failure' => 'failures/events'))
+            kusto.register
+            logger = kusto.instance_variable_get(:@logger)
+            allow(logger).to receive(:error)
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(logger).to have_received(:error)
+              .with('Dropping events because the failure file cannot be opened safely.', anything)
+          end
+        end
+      end
+
+      it 'revalidates the directory of a cached output file before recreating it' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}/events", 'recovery' => false))
+          kusto.register
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'shared'), "{\"id\":1}\n"]])
+          shared = File.join(directory, 'shared')
+          File.delete(File.join(shared, 'events.mydatabase.mytable'))
+          File.chmod(0o777, shared)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'shared'), "{\"id\":2}\n"]])
+          kusto.close
+
+          expect(Dir.children(shared)).to be_empty
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":2}\n")
+        end
+      end
+
+      it 'refuses a trusted symlink inside a directory that other users can write to' do
+        Dir.mktmpdir('kusto-queued-link-parent') do |directory|
+          directory = File.realpath(directory)
+          target = File.join(directory, 'target')
+          Dir.mkdir(target, 0o700)
+          shared = File.join(directory, 'shared')
+          Dir.mkdir(shared)
+          File.chmod(0o777, shared)
+          File.symlink(target, File.join(shared, 'link'))
+          kusto = described_class.new(options.merge('path' => "#{shared}/link/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(
+            LogStash::ConfigurationError, /not trusted: #{Regexp.escape(shared)} is writable by group or other users/
+          )
+        end
+      end
+
+      it 'refuses a spool root that resolves to the filesystem root' do
+        Dir.mktmpdir('kusto-queued-root') do |directory|
+          directory = File.realpath(directory)
+          File.symlink('/', File.join(directory, 'link'))
+          kusto = described_class.new(options.merge('path' => "#{directory}/link/%{+YYYY}"))
+
+          expect { kusto.register }.to raise_error(LogStash::ConfigurationError, %r{not trusted: / is the filesystem root})
+        end
+      end
+
+      it 'writes events to the failure file when a cached output file becomes group-writable' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          path = File.join(directory, 'events.mydatabase.mytable')
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false))
+          kusto.register
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          File.chmod(0o666, path)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":2}\n"]])
+          kusto.close
+
+          expect(File.read(path)).to eq("{\"id\":1}\n")
+          expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":2}\n")
+        end
+      end
+
+      context 'when the Windows spool cannot be verified' do
+        it 'refuses to start on Windows unless allow_unverified_spool is set' do
+          Dir.mktmpdir('kusto-queued-windows') do |directory|
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{File.realpath(directory)}/%{+YYYY}"))
+
+            expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /allow_unverified_spool => true/)
+            expect(LogStash::Outputs::Kusto::Ingestor).not_to have_received(:new)
+          end
+        end
+
+        it 'starts with a warning on Windows when allow_unverified_spool is set' do
+          Dir.mktmpdir('kusto-queued-windows') do |directory|
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{File.realpath(directory)}/%{+YYYY}",
+                                                      'allow_unverified_spool' => true))
+            logger = kusto.instance_variable_get(:@logger)
+            allow(logger).to receive(:warn)
+
+            kusto.register
+
+            expect(logger).to have_received(:warn).with(/not performed on Windows/, anything)
+            kusto.close
+          end
+        end
+
+        it 'ignores allow_unverified_spool on other platforms' do
+          Dir.mktmpdir('kusto-queued-windows') do |directory|
+            directory = File.realpath(directory)
+            File.chmod(0o777, directory)
+            allow(Gem).to receive(:win_platform?).and_return(false)
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{+YYYY}", 'allow_unverified_spool' => true))
+
+            expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /is writable by group or other users/)
+          end
+        end
+      end
+
+      it 'does not create directories through an untrusted path when registration fails' do
+        Dir.mktmpdir('kusto-queued-create') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            shared = File.join(directory, 'shared')
+            Dir.mkdir(shared)
+            File.chmod(0o777, shared)
+            File.symlink(File.realpath(outside), File.join(shared, 'link'))
+            kusto = described_class.new(options.merge('path' => "#{shared}/link/new/spool/%{+YYYY}"))
+
+            expect { kusto.register }.to raise_error(LogStash::ConfigurationError, /is writable by group or other users/)
+            expect(Dir.children(outside)).to be_empty
+          end
+        end
+      end
+
+      it 'warns when events go to a deleted, still-open file because create_if_deleted is false' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          kusto = described_class.new(options.merge('path' => "#{directory}/%{type}", 'recovery' => false,
+                                                    'create_if_deleted' => false))
+          kusto.register
+          logger = kusto.instance_variable_get(:@logger)
+          allow(logger).to receive(:warn)
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":1}\n"]])
+          File.delete(File.join(directory, '_filepath_failures'))
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'events'), "{\"id\":2}\n"]])
+          kusto.close
+
+          expect(logger).to have_received(:warn).with(/deleted file because create_if_deleted is false/, anything).once
+        end
+      end
+
+      it 'does not follow a symlink planted at a removed spool root' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            root = File.join(directory, 'spool')
+            kusto = described_class.new(options.merge('path' => "#{root}/%{type}/events", 'recovery' => false))
+            kusto.register
+            logger = kusto.instance_variable_get(:@logger)
+            allow(logger).to receive(:error)
+            Dir.rmdir(root)
+            File.symlink(outside, root)
+            # The root is missing when first checked and the symlink appears before it is used.
+            lookups = 0
+            allow(File).to receive(:lstat).and_call_original
+            allow(File).to receive(:lstat).with(root).and_wrap_original do |original, *args|
+              (lookups += 1) == 1 ? raise(Errno::ENOENT) : original.call(*args)
+            end
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'a'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(logger).to have_received(:error)
+              .with('Dropping events because the failure file cannot be opened safely.', anything)
+          end
+        end
+      end
+
+      it 'keeps symlink checks below the spool root on Windows' do
+        Dir.mktmpdir('kusto-queued-windows') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            File.symlink(outside, File.join(directory, 'linked'))
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}/events", 'recovery' => false,
+                                                      'allow_unverified_spool' => true))
+            kusto.register
+
+            kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'linked'), "{\"id\":1}\n"]])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(File.read(File.join(directory, '_filepath_failures'))).to eq("{\"id\":1}\n")
+          end
+        end
+      end
+
+      it 'does not recreate a removed spool root when its parent has become untrusted' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          parent = File.join(directory, 'parent')
+          Dir.mkdir(parent, 0o700)
+          root = File.join(parent, 'spool')
+          kusto = described_class.new(options.merge('path' => "#{root}/%{type}/events", 'recovery' => false))
+          kusto.register
+          logger = kusto.instance_variable_get(:@logger)
+          allow(logger).to receive(:error)
+          Dir.rmdir(root)
+          File.chmod(0o777, parent)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'a'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(File.exist?(root)).to be(false)
+          expect(logger).to have_received(:error)
+            .with('Dropping events because the failure file cannot be opened safely.', anything)
+        end
+      end
+
+      it 'refuses writes when the parent of an existing spool root becomes untrusted' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          parent = File.join(directory, 'parent')
+          Dir.mkdir(parent, 0o700)
+          root = File.join(parent, 'spool')
+          kusto = described_class.new(options.merge('path' => "#{root}/%{type}/events", 'recovery' => false))
+          kusto.register
+          logger = kusto.instance_variable_get(:@logger)
+          allow(logger).to receive(:error)
+          File.chmod(0o777, parent)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'a'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(Dir.children(root)).to be_empty
+          expect(logger).to have_received(:error)
+            .with('Dropping events because the failure file cannot be opened safely.', anything)
+        end
+      end
+
+      it 'checks every backslash-separated component on Windows' do
+        Dir.mktmpdir('kusto-queued-windows') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            File.symlink(outside, File.join(directory, 'linked'))
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}/events", 'recovery' => false,
+                                                      'allow_unverified_spool' => true))
+            kusto.register
+
+            kusto.multi_receive_encoded([
+              [LogStash::Event.new('type' => 'linked\\sub'), "{\"id\":1}\n"],
+              [LogStash::Event.new('type' => 'a\\..\\b'), "{\"id\":2}\n"]
+            ])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(Dir.children(directory)).to contain_exactly('linked', '_filepath_failures')
+            expect(File.read(File.join(directory, '_filepath_failures')).lines)
+              .to contain_exactly("{\"id\":1}\n", "{\"id\":2}\n")
+          end
+        end
+      end
+
+      it 'uses the canonical root reached by the verified traversal' do
+        Dir.mktmpdir('kusto-queued-canonical') do |directory|
+          directory = File.realpath(directory)
+          target = File.join(directory, 'target')
+          Dir.mkdir(target, 0o700)
+          File.symlink(target, File.join(directory, 'link'))
+          allow(File).to receive(:realpath).and_call_original
+          allow(File).to receive(:realpath).with(File.join(directory, 'link')).and_return(File.join(directory, 'elsewhere'))
+          kusto = described_class.new(options.merge('path' => "#{directory}/link/%{+YYYY}"))
+
+          kusto.register
+
+          expect(kusto.instance_variable_get(:@path)).to start_with("#{target}/")
+          kusto.close
+        end
       end
     end
 

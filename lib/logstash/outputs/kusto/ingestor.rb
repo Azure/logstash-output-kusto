@@ -3,6 +3,7 @@
 require 'logstash/outputs/base'
 require 'logstash/namespace'
 require 'logstash/errors'
+require 'logstash/outputs/kusto/spool_trust'
 
 class LogStash::Outputs::Kusto < LogStash::Outputs::Base
   ##
@@ -15,6 +16,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     FINAL_STREAMING_STATUSES = %w[Skipped PartiallySucceeded].freeze
 
     class StreamingIngestionError < StandardError; end
+    class UnsafeQueuedFileError < StandardError; end
 
     DEFAULT_THREADPOOL = Concurrent::ThreadPoolExecutor.new(
       min_threads: 1,
@@ -23,10 +25,14 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       fallback_policy: :caller_runs
     )
     LOW_QUEUE_LENGTH = 3
+    QUEUED_FILE_OPEN_FLAGS = %i[NOFOLLOW NONBLOCK].reduce(File::RDONLY) do |flags, name|
+      File.const_defined?(name) ? flags | File.const_get(name) : flags
+    end
     FIELD_REF = /%\{[^}]+\}/
 
-    def initialize(ingest_url, app_id, app_key, app_tenant, managed_identity_id, cli_auth, database, table, json_mapping, delete_local, proxy_host , proxy_port , proxy_protocol,logger, threadpool = DEFAULT_THREADPOOL, ingestion_mode = 'queued', streaming_max_retry_attempts = 2, streaming_retry_backoff_seconds = 1, kusto_client = nil, sleeper = nil, streaming_metric = nil)
+    def initialize(ingest_url, app_id, app_key, app_tenant, managed_identity_id, cli_auth, database, table, json_mapping, delete_local, proxy_host , proxy_port , proxy_protocol,logger, threadpool = DEFAULT_THREADPOOL, ingestion_mode = 'queued', streaming_max_retry_attempts = 2, streaming_retry_backoff_seconds = 1, kusto_client = nil, sleeper = nil, streaming_metric = nil, queued_file_root = nil)
       @workers_pool = threadpool
+      @queued_file_root = queued_file_root
       @logger = logger
       @ingestion_mode = ingestion_mode
       @streaming_max_retry_attempts = streaming_max_retry_attempts
@@ -196,7 +202,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     private
     def upload_queued(path, delete_on_success)
-      file_size = File.size(path)
+      file_size = verify_queued_file(path)
       @logger.debug("Sending file to kusto: #{path}. size: #{file_size}")
 
       # TODO: dynamic routing
@@ -219,8 +225,13 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       else
         @logger.warn("File #{path} is an empty file and is not ingested.")
       end
-      File.delete(path) if delete_on_success
+      delete_submitted_file(path) if delete_on_success
       @logger.debug("File #{path} sent to kusto.")
+    rescue UnsafeQueuedFileError, Errno::ELOOP => e
+      @logger.error('Refusing to ingest unsafe file.', exception: e.class, message: e.message, path: path)
+    rescue Errno::EACCES => e
+      @logger.error('Permission denied for queued file; leaving it on disk without retrying.',
+                    exception: e.class, message: e.message, path: path)
     rescue Errno::ENOENT => e
       @logger.error("File doesn't exist! Unrecoverable error.", exception: e.class, message: e.message, path: path, backtrace: e.backtrace)
     rescue Java::JavaNioFile::NoSuchFileException => e
@@ -233,6 +244,56 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       @logger.error('Uploading failed, retrying.', exception: e.class, message: e.message, path: path, backtrace: e.backtrace)
       sleep RETRY_DELAY_SECONDS
       retry
+    end
+
+    # The spool root was verified as trusted at startup; the directories below it are checked on every
+    # use. A no-follow, non-blocking open keeps symlinks and named pipes from redirecting or hanging the upload.
+    # Files must be owned by the Logstash user and not writable by group or other users, as for the writer.
+    # ELOOP/EMLINK come from NOFOLLOW on a symlink, ENXIO from a named pipe and EISDIR from a directory.
+    private
+    def verify_queued_file(path)
+      verify_queued_directories(path)
+      raise UnsafeQueuedFileError, 'file is a symbolic link' if SpoolTrust.windows_symlink?(path)
+
+      File.open(path, QUEUED_FILE_OPEN_FLAGS) do |file|
+        stat = file.stat
+        problem = SpoolTrust.file_problem(stat)
+        raise UnsafeQueuedFileError, problem unless problem.nil?
+
+        stat.size
+      end
+    rescue Errno::ELOOP, Errno::EMLINK, Errno::ENXIO, Errno::EISDIR => e
+      raise UnsafeQueuedFileError, "#{e.class}: #{e.message}"
+    rescue Errno::EACCES
+      # Permission denied on a file that is known to be unsafe is refused; any other EACCES is not retried.
+      problem = begin
+                  SpoolTrust.file_problem(File.lstat(path))
+                rescue SystemCallError
+                  nil
+                end
+      raise if problem.nil?
+
+      raise UnsafeQueuedFileError, problem
+    end
+
+    # The file was already submitted, so cleanup failures must not be retried or reported as ingest failures.
+    private
+    def delete_submitted_file(path)
+      verify_queued_directories(path)
+      File.delete(path)
+    rescue Errno::ENOENT
+      nil
+    rescue UnsafeQueuedFileError, SystemCallError => e
+      @logger.warn('File was submitted for ingestion but could not be deleted. Remove it manually so it is not ' \
+                   'ingested again on recovery.', exception: e.class, message: e.message, path: path)
+    end
+
+    private
+    def verify_queued_directories(path)
+      return if @queued_file_root.nil?
+
+      problem = SpoolTrust.below_root_problem(@queued_file_root, File.dirname(path))
+      raise UnsafeQueuedFileError, problem unless problem.nil?
     end
 
     private

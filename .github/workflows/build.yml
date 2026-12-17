@@ -3,6 +3,9 @@ name: build
 on:
   push:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build gem
@@ -11,12 +14,11 @@ jobs:
     permissions:
       checks: write
       pull-requests: write
-      id-token: write
       contents: read
     strategy:
       matrix:
         logstash: [
-          { version: '8.7.0', url: "https://artifacts.elastic.co/downloads/logstash/logstash-8.7.0-linux-x86_64.tar.gz" , main: 'true' }
+          { version: '8.7.0', url: "https://artifacts.elastic.co/downloads/logstash/logstash-8.7.0-linux-x86_64.tar.gz" , sha512: '4ad160060daf05ae28722afe1f03180792a2b7e528bd18b470fe5979caff6474e766af08fa734a8d2f2a1f9d65072e2568ea2dfbdea5c01296ab88ff4bdd2b8a', main: 'true' }
         ]
     env:
       LOGSTASH_SOURCE: 1
@@ -28,6 +30,7 @@ jobs:
         run: |
           echo "Getting logstash version ${{matrix.logstash.version}}"
           wget -O logstash.tar.gz ${{matrix.logstash.url}}
+          echo "${{matrix.logstash.sha512}}  logstash.tar.gz" | sha512sum -c -
           tar -xf logstash.tar.gz
           mv logstash*/ logstash
         working-directory: /home/runner
@@ -41,6 +44,7 @@ jobs:
         uses: actions/checkout@0717577d45739eb3c851188b29f50ed6c0b2194e # v2.8.0
         with:
           path: 'kusto'
+          persist-credentials: false
       - name: List CWD
         run: ls -al
         working-directory: 'kusto' 
