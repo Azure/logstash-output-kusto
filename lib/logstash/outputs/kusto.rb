@@ -691,8 +691,10 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
   # Existing subdirectories below the root are only reused if they pass the same trust rules. Paths are
   # checked on every use, including cached ones, because a deleted file is recreated through its path.
+  # The returned (on Windows, separator-normalised) path is the one that was checked, opened and uploaded.
   private
   def trusted_queued_path(path)
+    path = SpoolTrust.normalize(path)
     problem = SpoolTrust.below_root_problem(@queued_spool_root, File.dirname(path), create_mode: @queued_dir_mode)
     raise UnsafeQueuedOutputFileError, "untrusted spool subdirectory: #{problem}" unless problem.nil?
 

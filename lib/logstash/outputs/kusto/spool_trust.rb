@@ -85,8 +85,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     end
 
     # Verifies a canonical path (from File.realpath) and all of its ancestors.
-    # Root-owned sticky directories (such as /tmp) are allowed as ancestors.
-    def chain_problem(canonical_path)
+    # Root-owned sticky directories (such as /tmp) are allowed as ancestors; with ancestor: true the
+    # last component is checked as an ancestor too.
+    def chain_problem(canonical_path, ancestor: false)
       return nil unless enforced?
 
       components = canonical_path.split(File::SEPARATOR).reject(&:empty?)
@@ -96,7 +97,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
         stat = File.lstat(current)
         return "#{current} is a symbolic link" if stat.symlink?
 
-        problem = directory_problem(current, stat, index < components.length)
+        problem = directory_problem(current, stat, ancestor || index < components.length)
         return problem if problem
       end
       nil
@@ -108,7 +109,9 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
     # Symlinks and sticky shared directories are not allowed. With create_mode, missing directories,
     # including a removed root, are created one at a time inside the verified parent. Path and symlink
     # checks also apply on Windows, where only the ownership and mode checks are skipped.
+    # On Windows, backslashes are treated as separators (see normalize) so every component is checked.
     def below_root_problem(root, directory, create_mode: nil)
+      directory = normalize(directory)
       return "#{directory} is outside #{root}" unless directory == root || directory.start_with?("#{root}/")
 
       components = directory[root.length..-1].split(File::SEPARATOR).reject(&:empty?)
@@ -122,6 +125,11 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
                rescue Errno::ENOENT
                  raise if create_mode.nil?
 
+                 # A removed root is recreated only if its ancestors still pass the registration checks.
+                 if component.nil?
+                   problem = chain_problem(File.dirname(root), ancestor: true)
+                   return problem if problem
+                 end
                  create_directory(current, create_mode)
                end
         return "#{current} is a symbolic link" if stat.symlink?
@@ -154,6 +162,12 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
       return 'file is writable by group or other users' if (stat.mode & 0o022).positive?
 
       nil
+    end
+
+    # Windows also accepts backslashes as separators; converting them to "/" keeps "." and ".."
+    # components intact for the canonical-path check and exposes every directory to the walk.
+    def normalize(path)
+      enforced? ? path : path.tr('\\', '/')
     end
 
     # Windows has no O_NOFOLLOW, so a symlink at the file itself is rejected before it is opened.

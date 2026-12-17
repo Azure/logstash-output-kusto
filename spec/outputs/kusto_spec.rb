@@ -775,6 +775,52 @@ describe LogStash::Outputs::Kusto do
         end
       end
 
+      it 'does not recreate a removed spool root when its parent has become untrusted' do
+        Dir.mktmpdir('kusto-queued-writer') do |directory|
+          directory = File.realpath(directory)
+          parent = File.join(directory, 'parent')
+          Dir.mkdir(parent, 0o700)
+          root = File.join(parent, 'spool')
+          kusto = described_class.new(options.merge('path' => "#{root}/%{type}/events", 'recovery' => false))
+          kusto.register
+          logger = kusto.instance_variable_get(:@logger)
+          allow(logger).to receive(:error)
+          Dir.rmdir(root)
+          File.chmod(0o777, parent)
+
+          kusto.multi_receive_encoded([[LogStash::Event.new('type' => 'a'), "{\"id\":1}\n"]])
+          kusto.close
+
+          expect(File.exist?(root)).to be(false)
+          expect(logger).to have_received(:error)
+            .with('Dropping events because the failure file cannot be opened safely.', anything)
+        end
+      end
+
+      it 'checks every backslash-separated component on Windows' do
+        Dir.mktmpdir('kusto-queued-windows') do |directory|
+          Dir.mktmpdir('kusto-queued-outside') do |outside|
+            directory = File.realpath(directory)
+            File.symlink(outside, File.join(directory, 'linked'))
+            allow(Gem).to receive(:win_platform?).and_return(true)
+            kusto = described_class.new(options.merge('path' => "#{directory}/%{type}/events", 'recovery' => false,
+                                                      'allow_unverified_spool' => true))
+            kusto.register
+
+            kusto.multi_receive_encoded([
+              [LogStash::Event.new('type' => 'linked\\sub'), "{\"id\":1}\n"],
+              [LogStash::Event.new('type' => 'a\\..\\b'), "{\"id\":2}\n"]
+            ])
+            kusto.close
+
+            expect(Dir.children(outside)).to be_empty
+            expect(Dir.children(directory)).to contain_exactly('linked', '_filepath_failures')
+            expect(File.read(File.join(directory, '_filepath_failures')).lines)
+              .to contain_exactly("{\"id\":1}\n", "{\"id\":2}\n")
+          end
+        end
+      end
+
       it 'uses the canonical root reached by the verified traversal' do
         Dir.mktmpdir('kusto-queued-canonical') do |directory|
           directory = File.realpath(directory)
