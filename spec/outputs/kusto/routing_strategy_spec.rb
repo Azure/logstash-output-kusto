@@ -55,6 +55,20 @@ describe LogStash::Outputs::Kusto, 'registration-time routing strategy' do
     LogStash::Event.new('id' => id, 'bucket' => 'now', 'target' => 'Routed', 'mapping' => 'Map')
   end
 
+  [
+    ['static queued', false, { 'upload_concurrent_count' => 10 }, [1, 10]],
+    ['default dynamic queued', true, {}, [3, 3]],
+    ['single-worker dynamic queued', true, { 'upload_concurrent_count' => 1 }, [1, 1]],
+    ['streaming', false, { 'ingestion_mode' => 'streaming', 'upload_concurrent_count' => 10 }, [1, 4]]
+  ].each do |mode, dynamic, options, sizes|
+    it "selects the background pool size for #{mode} without starting idle workers" do
+      plugin = output('pool', dynamic, options.merge('streaming_temp_directory' => "#{@directory}/streaming"))
+      pool = plugin.instance_variable_get(:@ingestor).instance_variable_get(:@workers_pool)
+      expect([pool.min_length, pool.max_length]).to eq(sizes)
+      expect(pool.length).to eq(0)
+    end
+  end
+
   [[false, true, false], [true, false, true]].each do |modes|
     it "isolates method selection and codec delivery across instances #{modes.inspect}" do
       outputs = modes.each_with_index.map { |dynamic, index| output("out#{index}", dynamic) }

@@ -141,6 +141,41 @@ describe LogStash::Outputs::Kusto, 'dynamic queued retirement and handoff' do
     end
   end
 
+  it 'starts two background uploads before the four-slot queue fills' do
+    plugin = output('upload_concurrent_count' => 2, 'upload_queue_size' => 4)
+    pool = plugin.instance_variable_get(:@ingestor).instance_variable_get(:@workers_pool)
+    expected = %w[one two three four].each_with_index.map do |route, id|
+      write(plugin, id, route)
+      [writer(plugin, route).path, 'db', route, 'map', "#{id}\n"]
+    end
+
+    entered, release = Queue.new, Concurrent::Event.new
+    allow(client).to receive(:ingestFromFile) do |source, properties|
+      path = source.getFilePath.to_s
+      received << [path, properties.getDatabaseName.to_s, properties.getTableName.to_s,
+                   properties.getIngestionMapping&.getIngestionMappingReference.to_s, File.binread(path)]
+      entered << Thread.current
+      release.wait
+      nil
+    end
+
+    begin
+      # The first scan marks the four writers inactive; the second retires and submits them.
+      submitter = worker { 2.times { plugin.send(:close_stale_files) } }
+      finish(submitter)
+      workers = [await(entered), await(entered)]
+      expect(workers.uniq.size).to eq(2)
+      expect(workers).not_to include(submitter)
+      expect(pool.queue_length).to eq(2)
+    ensure
+      release.set
+    end
+
+    plugin.close
+    expect(Array.new(received.size) { received.pop(true) }).to match_array(expected)
+    expect(client).to have_received(:close).once
+  end
+
   it 'keeps dynamic writes and flushing available during a saturated caller-runs upload' do
     plugin = output
     write(plugin, 1)

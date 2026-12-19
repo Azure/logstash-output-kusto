@@ -464,7 +464,7 @@ class LogStash::Outputs::Kusto < LogStash::Outputs::Base
 
     begin
       executor = Concurrent::ThreadPoolExecutor.new(
-        min_threads: 1,
+        min_threads: (@dynamic_routing && ingestion_mode == 'queued') ? upload_concurrent_count : 1,
         max_threads: ingestion_mode == 'queued' ? upload_concurrent_count : streaming_concurrent_requests,
         max_queue: upload_queue_size,
         fallback_policy: :caller_runs

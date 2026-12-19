@@ -115,7 +115,7 @@ The default spool is a destination-specific directory under Logstash `path.data`
 
 | Parameter Name | Description | Notes |
 | --- | --- | --- |
-| **path** | The plugin writes events to temporary files before sending them to ADX. This parameter includes a path where files should be written and a time expression for file rotation to trigger an upload to the ADX service. The example above shows how to rotate the files every minute and check the Logstash docs for more information on time expressions. | Required for queued ingestion |
+| **path** | A new event-time bucket selects a writer. Flushing writes buffered bytes; eligible cleanup or shutdown closes the file for submission. | Required for queued ingestion |
 | **ingest_url** | The Kusto endpoint for ingestion-related communication. See it on the Azure Portal.| Required|
 | **app_id, app_key, app_tenant**| Credentials required to connect to the ADX service. Be sure to use an application with 'ingest' privileges. | Optional|
 | **managed_identity**| Managed Identity to authenticate. For user-based managed ID, use the Client ID GUID. For system-based, use the value `system`. The ID needs to have 'ingest' privileges on the cluster. | Optional|
@@ -129,6 +129,8 @@ The default spool is a destination-specific directory under Logstash `path.data`
 | **recovery** | If set to true (default), plugin will attempt to resend pre-existing temp files upon startup. With streaming, disabling recovery can leave committed spool files unprocessed after restart. | |
 | **delete_temp_files** | Determines if temp files will be deleted after a successful upload (true is default; set false for debug purposes only)| |
 | **flush_interval** | Queued-mode flush cadence in seconds. Default is 2; 0 flushes after each file's grouped writes within a received batch. Increasing it reduces flush frequency, but buffered writes may be lost on abrupt failure. Flushing does not initiate upload or guarantee power-loss durability. | |
+| **upload_concurrent_count** | Maximum background upload workers per queued output. This does not include submitting threads that run uploads inline. | Defaults to 3 |
+| **upload_queue_size** | Waiting uploads per output, not open files. When all workers and a positive-sized queue are full, the submitting thread runs the upload inline. On the JRuby executor, `0` selects an unbounded queue, so it does not provide queue-full backpressure. | Defaults to 30 |
 | **dir_mode** | Directory permissions. Streaming defaults to `0700` and rejects group- or world-writable values. | |
 | **file_mode** | Temporary-file permissions. Streaming defaults to `0600` and rejects group- or world-writable values. | |
 | **proxy_host** | The proxy hostname for redirecting traffic to Kusto.| |
@@ -308,12 +310,16 @@ Notes and caveats:
   interval upload therefore does not hold the writer mutex and block unrelated
   active writers or periodic flushing. Shutdown stops accepting new batches, waits
   for admitted batches before closing the remaining writers, and drains pending
-  handoffs before stopping the executor. The existing bounded upload queue and retry policy
-  remain: submitting workers and shutdown can still wait indefinitely during an
-  outage. No additional unbounded queue is introduced. Failed handoffs leave files
+  handoffs before stopping the executor. Queued retries can still delay submitting
+  workers and shutdown indefinitely during an outage. Failed handoffs leave files
   on disk for recovery; foreground failures propagate, while interval and shutdown
   failures are logged. This does not change static cleanup locking or introduce
   static retirement directories.
+- **Dynamic queued upload workers.** Each output shares one pool across destinations.
+  Workers start on submission, not at pool construction. Startup recovery can submit
+  files before registration returns. The pool starts up to `upload_concurrent_count`
+  background workers before queueing additional work. Even serial submissions can
+  leave that many workers idle until the output closes.
 - **High-cardinality routing has an operational cost.** Dynamic mode keeps one
   open temporary file per distinct *(time window × database × table × mapping)*
   combination, so routing to many destinations means many concurrent file
